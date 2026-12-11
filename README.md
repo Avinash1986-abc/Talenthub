@@ -15,11 +15,13 @@ Talent Hub is a campus placement portal built with Node.js, Express, SQLite, and
    npm install
    ```
 
-2. Initialize and populate the database with sample records:
+2. Initialize the placement cell account (only creates it if it does not already exist; never removes existing records):
 
    ```bash
    npm run seed
    ```
+
+   You can configure the initial account with the `PLACEMENT_EMAIL` and `PLACEMENT_PASSWORD` environment variables (defaults: `placement@talenthub.test` / `Placement@123`).
 
 3. Start the server:
 
@@ -27,22 +29,19 @@ Talent Hub is a campus placement portal built with Node.js, Express, SQLite, and
    npm start
    ```
 
-4. Open `http://localhost:3000` in your browser.
+4. Open `http://localhost:3000` in your browser. Students can create accounts on `/register.html`, and companies can submit registrations on `/company-register.html`.
 
 ## Roles
 
-- **student**: View profile, check job eligibility, apply to eligible jobs, track application status, and download offer letters.
-- **company**: Register for approval, post jobs, view and update applicant statuses, issue offer letters to selected candidates, and search students by branch.
-- **placement_cell**: Review and approve/reject pending companies, monitor placement counts, search students, view all applications and offers, and deactivate companies or jobs.
+- **student**: Register via `/register.html`, view profile, check job eligibility, apply to eligible jobs, track application status, and download offer letters.
+- **company**: Register via `/company-register.html` (requires placement cell approval), post jobs, view and update applicant statuses, issue offer letters to selected candidates, and search students by branch.
+- **placement_cell**: Initialized by `npm run seed`. Review and approve/reject pending companies, monitor placement counts, search students, view all applications and offers, and deactivate companies or jobs.
 
-## Seeded Accounts
+## Initial Account
 
-| Role | Email | Password | Status |
+| Role | Email | Password | Env Variables |
 | :--- | :--- | :--- | :--- |
-| Placement Cell | `placement@talenthub.test` | `Placement@123` | Active |
-| Company | `company@acme.test` | `Company@123` | Active |
-| Company | `pending@orbit.test` | `Company@123` | Pending |
-| Student | `asha@student.test` | `Student@123` | Active |
+| Placement Cell | `placement@talenthub.test` | `Placement@123` | `PLACEMENT_EMAIL`, `PLACEMENT_PASSWORD` |
 
 ## API Reference
 
