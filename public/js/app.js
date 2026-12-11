@@ -243,7 +243,8 @@
         { href: '#placement-students-card', label: 'Students' },
         { href: '#placement-jobs-card', label: 'Jobs' },
         { href: '#placement-applications-card', label: 'Applications' },
-        { href: '#placement-offers-card', label: 'Offers' }
+        { href: '#placement-offers-card', label: 'Offers' },
+        { href: '#placement-deletion-log-card', label: 'Deletion History' }
       ]
     };
 
@@ -337,9 +338,12 @@
 
     jobsList.innerHTML = jobs
       .map((job) => {
+        const isClosed = job.status === 'closed';
         let applyControl;
         if (job.applied) {
           applyControl = `<button type="button" class="btn btn-outline btn-sm" disabled>Applied (${escapeHtml(job.application_status)})</button>`;
+        } else if (isClosed) {
+          applyControl = `<button type="button" class="btn btn-outline btn-sm" disabled>Closed</button>`;
         } else if (job.eligible) {
           applyControl = `<button type="button" class="btn btn-primary btn-sm apply-job-btn" data-job-id="${job.id}">Apply</button>`;
         } else {
@@ -348,9 +352,12 @@
 
         return `
           <div class="job-card">
-            <div>
-              <div class="job-title">${escapeHtml(job.title)}</div>
-              <div class="job-company">${escapeHtml(job.company)}</div>
+            <div class="card-top">
+              <div>
+                <div class="job-title">${escapeHtml(job.title)}</div>
+                <div class="job-company">${escapeHtml(job.company)}</div>
+              </div>
+              ${isClosed ? renderStatusBadge('Closed') : ''}
             </div>
             <p class="job-desc">${escapeHtml(job.description)}</p>
             <div class="job-specs">
@@ -359,7 +366,8 @@
               <span class="spec-chip">Max Backlogs: ${escapeHtml(job.max_backlogs)}</span>
               <span class="spec-chip">Last Date: ${escapeHtml(job.last_date)}</span>
             </div>
-            ${!job.applied && !job.eligible && job.ineligible_reason ? `<div class="apply-reason">${escapeHtml(job.ineligible_reason)}</div>` : ''}
+            ${isClosed && !job.applied ? '<div class="apply-reason">Application deadline has passed</div>' : ''}
+            ${!isClosed && !job.applied && !job.eligible && job.ineligible_reason ? `<div class="apply-reason">${escapeHtml(job.ineligible_reason)}</div>` : ''}
             <div class="job-actions">
               ${applyControl}
               <button type="button" class="btn btn-outline btn-sm check-job-btn" data-job-id="${job.id}">Check Eligibility</button>
@@ -602,6 +610,10 @@
           actions = `<button type="button" class="btn btn-outline btn-sm company-status-btn" data-company-id="${company.id}" data-status="active">Activate</button>`;
         }
 
+        const deleteBtn = company.can_delete
+          ? `<button type="button" class="btn btn-danger btn-sm delete-company-btn" data-company-id="${company.id}" data-company-name="${escapeHtml(company.company_name)}">Delete</button>`
+          : `<button type="button" class="btn btn-outline btn-sm" disabled title="${escapeHtml(company.delete_blocked_reason)}">Delete (${escapeHtml(company.delete_blocked_reason)})</button>`;
+
         return `
           <tr>
             <td>${escapeHtml(company.company_name)}</td>
@@ -609,7 +621,7 @@
             <td>${escapeHtml(company.email)}</td>
             <td>${escapeHtml(company.website)}</td>
             <td>${renderStatusBadge(company.status)}</td>
-            <td><div class="action-group">${actions}</div></td>
+            <td><div class="action-group">${actions}${deleteBtn}</div></td>
           </tr>
         `;
       })
@@ -631,9 +643,19 @@
 
     tbody.innerHTML = jobs
       .map((job) => {
-        const nextStatus = job.status === 'active' ? 'deactivated' : 'active';
-        const btnClass = job.status === 'active' ? 'btn-danger' : 'btn-outline';
-        const btnLabel = job.status === 'active' ? 'Deactivate' : 'Activate';
+        let actionHtml = '<span class="muted">Closed</span>';
+        if (job.status !== 'closed') {
+          const nextStatus = job.status === 'active' ? 'deactivated' : 'active';
+          const btnClass = job.status === 'active' ? 'btn-danger' : 'btn-outline';
+          const btnLabel = job.status === 'active' ? 'Deactivate' : 'Activate';
+          actionHtml = `
+            <button type="button" class="btn ${btnClass} btn-sm job-status-btn" data-job-id="${job.id}" data-status="${nextStatus}">
+              ${btnLabel}
+            </button>
+          `;
+        }
+
+        const statusLabel = job.status === 'closed' ? 'Closed' : job.status;
 
         return `
           <tr>
@@ -643,12 +665,8 @@
             <td>${escapeHtml(job.allowed_branch)}</td>
             <td>${escapeHtml(job.max_backlogs)}</td>
             <td>${escapeHtml(job.last_date)}</td>
-            <td>${renderStatusBadge(job.status)}</td>
-            <td>
-              <button type="button" class="btn ${btnClass} btn-sm job-status-btn" data-job-id="${job.id}" data-status="${nextStatus}">
-                ${btnLabel}
-              </button>
-            </td>
+            <td>${renderStatusBadge(statusLabel)}</td>
+            <td>${actionHtml}</td>
           </tr>
         `;
       })
@@ -708,6 +726,33 @@
             <td>${escapeHtml(offer.company)}</td>
             <td>${escapeHtml(offer.filename)}</td>
             <td>${escapeHtml(formatDate(offer.issued_at))}</td>
+          </tr>
+        `
+      )
+      .join('');
+  }
+
+  function renderDeletionLog(logs) {
+    const tbody = document.getElementById('placement-deletion-log-body');
+    const count = document.getElementById('placement-deletion-count');
+    if (count) {
+      count.textContent = `${logs.length} ${logs.length === 1 ? 'Record' : 'Records'}`;
+    }
+    if (!tbody) return;
+
+    if (!logs.length) {
+      tbody.innerHTML = '<tr><td colspan="4" class="muted">No companies deleted yet.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = logs
+      .map(
+        (log) => `
+          <tr>
+            <td>${escapeHtml(log.company_name)}</td>
+            <td>${escapeHtml(log.deleted_by)}</td>
+            <td>${escapeHtml(formatDate(log.deleted_at))}</td>
+            <td>${escapeHtml(log.reason || '-')}</td>
           </tr>
         `
       )
@@ -1052,18 +1097,20 @@
       }
 
       async function refreshPlacementDashboard() {
-        const [summaryData, companiesData, jobsData, appsData, offersData] = await Promise.all([
+        const [summaryData, companiesData, jobsData, appsData, offersData, logData] = await Promise.all([
           apiRequest('/api/placement/summary'),
           apiRequest('/api/companies'),
           apiRequest('/api/jobs'),
           apiRequest('/api/applications'),
-          apiRequest('/api/offers')
+          apiRequest('/api/offers'),
+          apiRequest('/api/deletion-log')
         ]);
         renderPlacementSummary(summaryData.counts || {});
         renderPlacementCompanies(companiesData.companies || []);
         renderPlacementJobs(jobsData.jobs || []);
         renderPlacementApplications(appsData.applications || []);
         renderPlacementOffers(offersData.offers || []);
+        renderDeletionLog(logData.logs || []);
       }
 
       try {
@@ -1072,9 +1119,78 @@
         showAlert(err.message);
       }
 
+      const deleteModal = document.getElementById('delete-company-modal');
+      const deleteCompanyNameEl = document.getElementById('delete-modal-company-name');
+      const deletePromptEl = document.getElementById('delete-confirm-prompt');
+      const deleteReasonInput = document.getElementById('delete-reason-input');
+      const deleteConfirmInput = document.getElementById('delete-confirm-name-input');
+      const confirmDeleteBtn = document.getElementById('confirm-delete-btn');
+      const cancelDeleteBtn = document.getElementById('cancel-delete-btn');
+
+      let pendingDeleteCompany = null;
+
+      function openDeleteModal(companyId, companyName) {
+        if (!deleteModal) return;
+        pendingDeleteCompany = { id: companyId, name: companyName };
+        if (deleteCompanyNameEl) deleteCompanyNameEl.textContent = companyName;
+        if (deletePromptEl) deletePromptEl.textContent = companyName;
+        if (deleteReasonInput) deleteReasonInput.value = '';
+        if (deleteConfirmInput) deleteConfirmInput.value = '';
+        if (confirmDeleteBtn) confirmDeleteBtn.disabled = true;
+        deleteModal.classList.remove('hidden');
+        if (deleteConfirmInput) deleteConfirmInput.focus();
+      }
+
+      function closeDeleteModal() {
+        pendingDeleteCompany = null;
+        if (deleteModal) deleteModal.classList.add('hidden');
+      }
+
+      if (deleteConfirmInput && confirmDeleteBtn) {
+        deleteConfirmInput.addEventListener('input', () => {
+          const matches =
+            pendingDeleteCompany && deleteConfirmInput.value.trim() === pendingDeleteCompany.name;
+          confirmDeleteBtn.disabled = !matches;
+        });
+      }
+
+      if (cancelDeleteBtn) {
+        cancelDeleteBtn.addEventListener('click', closeDeleteModal);
+      }
+
+      if (confirmDeleteBtn) {
+        confirmDeleteBtn.addEventListener('click', async () => {
+          if (!pendingDeleteCompany) return;
+          clearAlert();
+          const { id } = pendingDeleteCompany;
+          const reason = deleteReasonInput ? deleteReasonInput.value.trim() : '';
+          try {
+            const res = await apiRequest(`/api/companies/${id}`, {
+              method: 'DELETE',
+              body: JSON.stringify({ reason })
+            });
+            closeDeleteModal();
+            showAlert(res.message || 'Company deleted.', 'success');
+            await refreshPlacementDashboard();
+          } catch (err) {
+            closeDeleteModal();
+            showAlert(err.message);
+          }
+        });
+      }
+
       const companiesBody = document.getElementById('placement-companies-body');
       if (companiesBody) {
         companiesBody.addEventListener('click', async (event) => {
+          const deleteBtn = event.target.closest('.delete-company-btn');
+          if (deleteBtn) {
+            clearAlert();
+            const companyId = deleteBtn.getAttribute('data-company-id');
+            const companyName = deleteBtn.getAttribute('data-company-name');
+            openDeleteModal(companyId, companyName);
+            return;
+          }
+
           const btn = event.target.closest('.company-status-btn');
           if (!btn) return;
           clearAlert();

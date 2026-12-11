@@ -63,6 +63,55 @@ function evaluateEligibility(student, job) {
   };
 }
 
+function getTodayDateString() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function autoCloseExpiredJobs(database) {
+  const today = getTodayDateString();
+  database
+    .prepare("UPDATE jobs SET status = 'closed' WHERE status = 'active' AND last_date < ?")
+    .run(today);
+}
+
+function getCompanyDeletionCheck(database, companyId) {
+  const jobStats = database
+    .prepare(
+      `SELECT COUNT(*) AS total_jobs,
+              COALESCE(SUM(CASE WHEN status != 'closed' THEN 1 ELSE 0 END), 0) AS open_jobs
+       FROM jobs
+       WHERE company_id = ?`
+    )
+    .get(companyId);
+
+  const inProgressRow = database
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM applications a
+       JOIN jobs j ON a.job_id = j.id
+       WHERE j.company_id = ? AND a.status IN ('Applied', 'Shortlisted')`
+    )
+    .get(companyId);
+
+  const totalJobs = Number(jobStats.total_jobs || 0);
+  const openJobs = Number(jobStats.open_jobs || 0);
+  const inProgressCount = Number(inProgressRow.count || 0);
+
+  const allJobsClosed = totalJobs > 0 && openJobs === 0;
+  const canDelete = inProgressCount === 0 || allJobsClosed;
+  const blockedReason = canDelete
+    ? ''
+    : `${inProgressCount} ${inProgressCount === 1 ? 'application' : 'applications'} still in progress`;
+
+  return {
+    total_jobs: totalJobs,
+    open_jobs: openJobs,
+    in_progress_applications: inProgressCount,
+    can_delete: canDelete,
+    delete_blocked_reason: blockedReason
+  };
+}
+
 function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
   const database = db || initDb();
   const authenticateToken = createAuthenticateToken(database);
@@ -293,6 +342,8 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
   });
 
   app.get('/api/jobs', authenticateToken, (req, res) => {
+    autoCloseExpiredJobs(database);
+
     if (req.user.role === 'student') {
       const student = database
         .prepare('SELECT id, branch, cgpa, backlogs FROM students WHERE user_id = ?')
@@ -306,7 +357,7 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
            FROM jobs j
            JOIN companies c ON j.company_id = c.id
            JOIN users u ON c.user_id = u.id
-           WHERE j.status = 'active' AND u.status = 'active'
+           WHERE j.status IN ('active', 'closed') AND u.status = 'active'
            ORDER BY j.id DESC`
         )
         .all();
@@ -540,6 +591,8 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
       return res.status(400).json({ error: 'Invalid job ID' });
     }
 
+    autoCloseExpiredJobs(database);
+
     const job = database
       .prepare(
         `SELECT j.id, j.title, j.min_cgpa, j.allowed_branch, j.max_backlogs, j.status,
@@ -555,6 +608,9 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
       return res.status(404).json({ error: 'Job not found' });
     }
 
+    if (job.status === 'closed') {
+      return res.status(400).json({ error: 'This job is closed and no longer accepting applications' });
+    }
     if (job.status !== 'active' || job.company_status !== 'active') {
       return res.status(400).json({ error: 'This job is no longer accepting applications' });
     }
@@ -790,7 +846,7 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
 
     const application = database
       .prepare(
-        `SELECT a.id, a.status, j.company_id, j.title AS job_title,
+        `SELECT a.id, a.student_id, a.status, j.company_id, j.title AS job_title,
                 c.company_name, u.name AS student_name, s.branch
          FROM applications a
          JOIN jobs j ON a.job_id = j.id
@@ -848,11 +904,21 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
     fs.writeFileSync(filePath, content, 'utf8');
 
     const result = database
-      .prepare('INSERT INTO offers (application_id, filename) VALUES (?, ?)')
-      .run(applicationId, filename);
+      .prepare(
+        'INSERT INTO offers (application_id, student_id, company_name, job_title, filename) VALUES (?, ?, ?, ?, ?)'
+      )
+      .run(
+        applicationId,
+        application.student_id,
+        application.company_name,
+        application.job_title,
+        filename
+      );
 
     const offer = database
-      .prepare('SELECT id, application_id, filename, issued_at FROM offers WHERE id = ?')
+      .prepare(
+        'SELECT id, application_id, student_id, company_name, job_title, filename, issued_at FROM offers WHERE id = ?'
+      )
       .get(result.lastInsertRowid);
 
     return res.status(201).json({
@@ -890,11 +956,12 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
   });
 
   app.get('/api/companies', authenticateToken, requireRole('placement_cell'), (req, res) => {
+    autoCloseExpiredJobs(database);
     const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
 
-    let companies;
+    let rawCompanies;
     if (statusFilter && ['active', 'pending', 'rejected', 'deactivated'].includes(statusFilter)) {
-      companies = database
+      rawCompanies = database
         .prepare(
           `SELECT c.id, c.user_id, c.company_name, u.name AS contact_person, u.email,
                   c.website, c.phone, u.status, c.created_at
@@ -905,7 +972,7 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
         )
         .all(statusFilter);
     } else {
-      companies = database
+      rawCompanies = database
         .prepare(
           `SELECT c.id, c.user_id, c.company_name, u.name AS contact_person, u.email,
                   c.website, c.phone, u.status, c.created_at
@@ -915,6 +982,11 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
         )
         .all();
     }
+
+    const companies = rawCompanies.map((comp) => ({
+      ...comp,
+      ...getCompanyDeletionCheck(database, comp.id)
+    }));
 
     return res.json({ companies });
   });
@@ -961,7 +1033,86 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
     });
   });
 
+  app.delete('/api/companies/:id', authenticateToken, requireRole('placement_cell'), (req, res) => {
+    const companyId = Number(req.params.id);
+    if (!Number.isInteger(companyId) || companyId <= 0) {
+      return res.status(400).json({ error: 'Invalid company ID' });
+    }
+
+    autoCloseExpiredJobs(database);
+
+    const company = database
+      .prepare('SELECT id, user_id, company_name FROM companies WHERE id = ?')
+      .get(companyId);
+
+    if (!company) {
+      return res.status(404).json({ error: 'Company not found' });
+    }
+
+    const deletionCheck = getCompanyDeletionCheck(database, companyId);
+    if (!deletionCheck.can_delete) {
+      return res.status(400).json({
+        error: deletionCheck.delete_blocked_reason
+      });
+    }
+
+    const rawReason = req.body && typeof req.body.reason === 'string' ? req.body.reason.trim() : '';
+    const reason = rawReason || 'Closed out by placement cell';
+    const deletedBy = `${req.user.name} (${req.user.email})`;
+
+    const deleteTx = database.transaction(() => {
+      database
+        .prepare(
+          `UPDATE offers
+           SET application_id = NULL
+           WHERE application_id IN (
+             SELECT a.id
+             FROM applications a
+             JOIN jobs j ON a.job_id = j.id
+             WHERE j.company_id = ?
+           )`
+        )
+        .run(companyId);
+
+      database
+        .prepare(
+          `DELETE FROM applications
+           WHERE job_id IN (SELECT id FROM jobs WHERE company_id = ?)`
+        )
+        .run(companyId);
+
+      database.prepare('DELETE FROM jobs WHERE company_id = ?').run(companyId);
+      database.prepare('DELETE FROM companies WHERE id = ?').run(companyId);
+      database.prepare('DELETE FROM users WHERE id = ?').run(company.user_id);
+
+      const logRes = database
+        .prepare('INSERT INTO deletion_log (company_name, deleted_by, reason) VALUES (?, ?, ?)')
+        .run(company.company_name, deletedBy, reason);
+
+      return database
+        .prepare('SELECT id, company_name, deleted_by, deleted_at, reason FROM deletion_log WHERE id = ?')
+        .get(logRes.lastInsertRowid);
+    });
+
+    const log = deleteTx();
+
+    return res.json({
+      message: `${company.company_name} has been deleted.`,
+      log
+    });
+  });
+
+  app.get('/api/deletion-log', authenticateToken, requireRole('placement_cell'), (req, res) => {
+    const logs = database
+      .prepare('SELECT id, company_name, deleted_by, deleted_at, reason FROM deletion_log ORDER BY id DESC')
+      .all();
+
+    return res.json({ logs });
+  });
+
   app.get('/api/placement/summary', authenticateToken, requireRole('placement_cell'), (req, res) => {
+    autoCloseExpiredJobs(database);
+
     const students = database.prepare('SELECT COUNT(*) AS count FROM students').get().count;
     const approved_companies = database
       .prepare("SELECT COUNT(*) AS count FROM companies c JOIN users u ON c.user_id = u.id WHERE u.status = 'active'")
@@ -1000,12 +1151,9 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
       const offers = database
         .prepare(
           `SELECT o.id, o.application_id, o.filename, o.issued_at,
-                  j.title AS job_title, c.company_name AS company
+                  o.job_title, o.company_name AS company
            FROM offers o
-           JOIN applications a ON o.application_id = a.id
-           JOIN jobs j ON a.job_id = j.id
-           JOIN companies c ON j.company_id = c.id
-           WHERE a.student_id = ?
+           WHERE o.student_id = ?
            ORDER BY o.id DESC`
         )
         .all(student.id);
@@ -1016,13 +1164,10 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
     const offers = database
       .prepare(
         `SELECT o.id, o.application_id, o.filename, o.issued_at,
-                j.title AS job_title, c.company_name AS company,
+                o.job_title, o.company_name AS company,
                 u.name AS student_name, s.branch
          FROM offers o
-         JOIN applications a ON o.application_id = a.id
-         JOIN jobs j ON a.job_id = j.id
-         JOIN companies c ON j.company_id = c.id
-         JOIN students s ON a.student_id = s.id
+         JOIN students s ON o.student_id = s.id
          JOIN users u ON s.user_id = u.id
          ORDER BY o.id DESC`
       )
@@ -1041,8 +1186,7 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
       .prepare(
         `SELECT o.id, o.filename, s.user_id
          FROM offers o
-         JOIN applications a ON o.application_id = a.id
-         JOIN students s ON a.student_id = s.id
+         JOIN students s ON o.student_id = s.id
          WHERE o.id = ?`
       )
       .get(offerId);
