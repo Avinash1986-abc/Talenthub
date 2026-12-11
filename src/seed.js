@@ -7,41 +7,97 @@ const DEFAULT_UPLOADS_DIR = process.env.UPLOADS_DIR || path.join(__dirname, '..'
 
 function seedDatabase(db, uploadsDir = DEFAULT_UPLOADS_DIR) {
   fs.mkdirSync(uploadsDir, { recursive: true });
+  for (const file of fs.readdirSync(uploadsDir)) {
+    if (file.endsWith('.txt')) {
+      fs.unlinkSync(path.join(uploadsDir, file));
+    }
+  }
 
   const seedTransaction = db.transaction(() => {
     db.exec(`
       DELETE FROM offers;
+      DELETE FROM applications;
       DELETE FROM jobs;
+      DELETE FROM companies;
       DELETE FROM students;
       DELETE FROM users;
     `);
 
     const insertUser = db.prepare(
-      'INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, ?)'
+      'INSERT INTO users (name, email, password_hash, role, status) VALUES (?, ?, ?, ?, ?)'
     );
     const insertStudent = db.prepare(
       'INSERT INTO students (user_id, branch, cgpa, backlogs, phone) VALUES (?, ?, ?, ?, ?)'
     );
+    const insertCompany = db.prepare(
+      'INSERT INTO companies (user_id, company_name, website, phone) VALUES (?, ?, ?, ?)'
+    );
     const insertJob = db.prepare(
-      'INSERT INTO jobs (title, company, min_cgpa, allowed_branch, max_backlogs, created_by) VALUES (?, ?, ?, ?, ?, ?)'
+      `INSERT INTO jobs (company_id, title, description, min_cgpa, allowed_branch, max_backlogs, last_date, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insertApplication = db.prepare(
+      'INSERT INTO applications (job_id, student_id, status) VALUES (?, ?, ?)'
     );
     const insertOffer = db.prepare(
-      'INSERT INTO offers (student_id, job_id, filename) VALUES (?, ?, ?)'
+      'INSERT INTO offers (application_id, filename) VALUES (?, ?)'
     );
 
-    const adminResult = insertUser.run(
+    insertUser.run(
       'Priya Nair',
-      'admin@talenthub.test',
-      hashPassword('Admin@123'),
-      'admin'
+      'placement@talenthub.test',
+      hashPassword('Placement@123'),
+      'placement_cell',
+      'active'
     );
 
-    const recruiterResult = insertUser.run(
-      'Rohan Mehta',
-      'recruiter@acme.test',
-      hashPassword('Recruit@123'),
-      'recruiter'
-    );
+    const companiesData = [
+      {
+        companyName: 'Acme Corp',
+        contactPerson: 'Rohan Mehta',
+        email: 'company@acme.test',
+        password: 'Company@123',
+        website: 'https://acme.test',
+        phone: '9800000001',
+        status: 'active'
+      },
+      {
+        companyName: 'Vertex Systems',
+        contactPerson: 'Sneha Kapoor',
+        email: 'hiring@vertex.test',
+        password: 'Company@123',
+        website: 'https://vertex.test',
+        phone: '9800000002',
+        status: 'active'
+      },
+      {
+        companyName: 'Orbit Tech',
+        contactPerson: 'Arjun Deshmukh',
+        email: 'pending@orbit.test',
+        password: 'Company@123',
+        website: 'https://orbit.test',
+        phone: '9800000003',
+        status: 'pending'
+      }
+    ];
+
+    const companyIds = {};
+    for (const comp of companiesData) {
+      const userRes = insertUser.run(
+        comp.contactPerson,
+        comp.email,
+        hashPassword(comp.password),
+        'company',
+        comp.status
+      );
+      const compRes = insertCompany.run(
+        userRes.lastInsertRowid,
+        comp.companyName,
+        comp.website,
+        comp.phone
+      );
+      companyIds[comp.email] = Number(compRes.lastInsertRowid);
+    }
 
     const studentsData = [
       {
@@ -84,7 +140,7 @@ function seedDatabase(db, uploadsDir = DEFAULT_UPLOADS_DIR) {
 
     const studentIds = {};
     for (const s of studentsData) {
-      const userRes = insertUser.run(s.name, s.email, hashPassword(s.password), 'student');
+      const userRes = insertUser.run(s.name, s.email, hashPassword(s.password), 'student', 'active');
       const studentRes = insertStudent.run(
         userRes.lastInsertRowid,
         s.branch,
@@ -96,82 +152,96 @@ function seedDatabase(db, uploadsDir = DEFAULT_UPLOADS_DIR) {
     }
 
     const job1 = insertJob.run(
+      companyIds['company@acme.test'],
       'Software Engineer',
-      'Acme Corp',
+      'Build scalable backend services and web APIs for enterprise products.',
       7.5,
       'CSE',
       0,
-      recruiterResult.lastInsertRowid
+      '2027-06-30',
+      'active'
     );
     const job2 = insertJob.run(
-      'Embedded Systems Engineer',
-      'Pulse Electronics',
-      7.5,
-      'ECE',
-      1,
-      adminResult.lastInsertRowid
-    );
-    const job3 = insertJob.run(
-      'Associate Product Analyst',
-      'Vertex Systems',
+      companyIds['company@acme.test'],
+      'Cloud Support Engineer',
+      'Monitor cloud infrastructure, troubleshoot deployments, and support product teams.',
       7.0,
       'CSE, ECE',
       1,
-      recruiterResult.lastInsertRowid
+      '2027-07-15',
+      'active'
+    );
+    const job3 = insertJob.run(
+      companyIds['hiring@vertex.test'],
+      'Embedded Systems Engineer',
+      'Develop firmware and hardware interfaces for connected devices.',
+      7.5,
+      'ECE',
+      1,
+      '2027-06-30',
+      'active'
+    );
+    const job4 = insertJob.run(
+      companyIds['hiring@vertex.test'],
+      'Associate Product Analyst',
+      'Analyze product usage metrics and collaborate with engineering teams.',
+      7.0,
+      'CSE, ECE',
+      1,
+      '2027-07-31',
+      'active'
     );
 
-    const offers = [
-      {
-        studentId: studentIds['asha@student.test'],
-        jobId: Number(job1.lastInsertRowid),
-        filename: 'offer_asha_acme.txt',
-        content: [
-          'TALENT HUB - OFFICIAL OFFER LETTER',
-          '==================================',
-          'Candidate: Asha Verma',
-          'Branch: CSE',
-          'Company: Acme Corp',
-          'Role: Software Engineer',
-          'Compensation: 12,00,000 INR per annum',
-          '',
-          'Dear Asha Verma,',
-          'Congratulations on your selection for the Software Engineer role at Acme Corp.',
-          'Please confirm your acceptance through the Talent Hub portal.',
-          '',
-          'Regards,',
-          'Acme Corp Hiring Team'
-        ].join('\n')
-      },
-      {
-        studentId: studentIds['neha@student.test'],
-        jobId: Number(job2.lastInsertRowid),
-        filename: 'offer_neha_pulse.txt',
-        content: [
-          'TALENT HUB - OFFICIAL OFFER LETTER',
-          '==================================',
-          'Candidate: Neha Kulkarni',
-          'Branch: ECE',
-          'Company: Pulse Electronics',
-          'Role: Embedded Systems Engineer',
-          'Compensation: 10,50,000 INR per annum',
-          '',
-          'Dear Neha Kulkarni,',
-          'Congratulations on your selection for the Embedded Systems Engineer role at Pulse Electronics.',
-          'Please confirm your acceptance through the Talent Hub portal.',
-          '',
-          'Regards,',
-          'Pulse Electronics Hiring Team'
-        ].join('\n')
-      }
-    ];
+    const app1 = insertApplication.run(
+      Number(job1.lastInsertRowid),
+      studentIds['asha@student.test'],
+      'Selected'
+    );
+    const app2 = insertApplication.run(
+      Number(job2.lastInsertRowid),
+      studentIds['vikram@student.test'],
+      'Applied'
+    );
+    const app3 = insertApplication.run(
+      Number(job3.lastInsertRowid),
+      studentIds['neha@student.test'],
+      'Shortlisted'
+    );
 
-    for (const offer of offers) {
-      insertOffer.run(offer.studentId, offer.jobId, offer.filename);
-      fs.writeFileSync(path.join(uploadsDir, offer.filename), offer.content, 'utf8');
-    }
+    const offerFilename = 'offer_asha_acme.txt';
+    const offerContent = [
+      'TALENT HUB - OFFICIAL OFFER LETTER',
+      '==================================',
+      'Candidate: Asha Verma',
+      'Branch: CSE',
+      'Company: Acme Corp',
+      'Role: Software Engineer',
+      'Compensation: 12,00,000 INR per annum',
+      '',
+      'Dear Asha Verma,',
+      'Congratulations on your selection for the Software Engineer role at Acme Corp.',
+      'Please review and retain this offer letter from the Talent Hub portal.',
+      '',
+      'Regards,',
+      'Acme Corp Hiring Team'
+    ].join('\n');
+
+    insertOffer.run(Number(app1.lastInsertRowid), offerFilename);
+    fs.writeFileSync(path.join(uploadsDir, offerFilename), offerContent, 'utf8');
 
     return {
-      jobs: [Number(job1.lastInsertRowid), Number(job2.lastInsertRowid), Number(job3.lastInsertRowid)]
+      companies: companyIds,
+      jobs: [
+        Number(job1.lastInsertRowid),
+        Number(job2.lastInsertRowid),
+        Number(job3.lastInsertRowid),
+        Number(job4.lastInsertRowid)
+      ],
+      applications: [
+        Number(app1.lastInsertRowid),
+        Number(app2.lastInsertRowid),
+        Number(app3.lastInsertRowid)
+      ]
     };
   });
 
