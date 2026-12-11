@@ -536,4 +536,227 @@ describe('Talent Hub functional tests', () => {
     const userCountAfter = db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
     assert.equal(userCountAfter, userCountBefore);
   });
+
+  it('auto-closes expired jobs on listing and blocks student applications to closed jobs', async () => {
+    const comp = await registerAndApproveCompany({
+      company_name: 'Horizon Systems',
+      name: 'Devika Rao',
+      email: 'devika@horizonsys.test',
+      website: 'https://horizonsys.test',
+      phone: '9822222222'
+    });
+
+    const pastDate = new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10);
+    const expiredJobRes = await request('/api/jobs', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${comp.token}` },
+      body: JSON.stringify({
+        title: 'Expired Role',
+        description: 'Past deadline role.',
+        min_cgpa: 6.0,
+        allowed_branch: 'ALL',
+        max_backlogs: 2,
+        last_date: pastDate
+      })
+    });
+    assert.equal(expiredJobRes.status, 201);
+    const expiredJobId = expiredJobRes.data.job.id;
+
+    const student = await registerAndLoginStudent({
+      name: 'Riya Sharma',
+      email: 'riya.closed@student.test',
+      branch: 'CSE',
+      cgpa: 8.5,
+      backlogs: 0,
+      phone: '9876540001'
+    });
+
+    const jobsListRes = await request('/api/jobs', {
+      headers: { Authorization: `Bearer ${student.token}` }
+    });
+    assert.equal(jobsListRes.status, 200);
+    const listedJob = jobsListRes.data.jobs.find((j) => j.id === expiredJobId);
+    assert.ok(listedJob);
+    assert.equal(listedJob.status, 'closed');
+
+    const applyClosedRes = await request(`/api/jobs/${expiredJobId}/apply`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${student.token}` }
+    });
+    assert.equal(applyClosedRes.status, 400);
+    assert.ok(applyClosedRes.data.error.toLowerCase().includes('closed'));
+  });
+
+  it('enforces company deletion rules, preserves student offers and files, and records deletion log', async () => {
+    const comp = await registerAndApproveCompany({
+      company_name: 'Orbit Dynamics',
+      name: 'Tarun Bose',
+      email: 'tarun@orbitdyn.test',
+      website: 'https://orbitdyn.test',
+      phone: '9833333333'
+    });
+
+    const jobRes = await request('/api/jobs', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${comp.token}` },
+      body: JSON.stringify({
+        title: 'Systems Analyst',
+        description: 'Analyze enterprise architectures.',
+        min_cgpa: 7.0,
+        allowed_branch: 'ALL',
+        max_backlogs: 1,
+        last_date: '2027-12-31'
+      })
+    });
+    assert.equal(jobRes.status, 201);
+    const jobId = jobRes.data.job.id;
+
+    const student1 = await registerAndLoginStudent({
+      name: 'Ananya Sen',
+      email: 'ananya.del@student.test',
+      branch: 'CSE',
+      cgpa: 8.6,
+      backlogs: 0,
+      phone: '9876540010'
+    });
+    const student2 = await registerAndLoginStudent({
+      name: 'Kabir Das',
+      email: 'kabir.del@student.test',
+      branch: 'ECE',
+      cgpa: 7.9,
+      backlogs: 0,
+      phone: '9876540011'
+    });
+
+    const app1Res = await request(`/api/jobs/${jobId}/apply`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${student1.token}` }
+    });
+    assert.equal(app1Res.status, 201);
+    const app1Id = app1Res.data.application.id;
+
+    const app2Res = await request(`/api/jobs/${jobId}/apply`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${student2.token}` }
+    });
+    assert.equal(app2Res.status, 201);
+    const app2Id = app2Res.data.application.id;
+
+    // A company cannot delete itself, and a student cannot delete a company
+    const selfDeleteRes = await request(`/api/companies/${comp.companyId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${comp.token}` }
+    });
+    assert.equal(selfDeleteRes.status, 403);
+
+    const studentDeleteRes = await request(`/api/companies/${comp.companyId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${student1.token}` }
+    });
+    assert.equal(studentDeleteRes.status, 403);
+
+    // Delete blocked while applications are still Applied or Shortlisted
+    await request(`/api/applications/${app2Id}/status`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${comp.token}` },
+      body: JSON.stringify({ status: 'Shortlisted' })
+    });
+
+    const companiesListBlocked = await request('/api/companies', {
+      headers: { Authorization: `Bearer ${placementToken}` }
+    });
+    const listedBlocked = companiesListBlocked.data.companies.find((c) => c.id === comp.companyId);
+    assert.equal(listedBlocked.can_delete, false);
+    assert.equal(listedBlocked.delete_blocked_reason, '2 applications still in progress');
+
+    const blockedDeleteRes = await request(`/api/companies/${comp.companyId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${placementToken}` }
+    });
+    assert.equal(blockedDeleteRes.status, 400);
+    assert.equal(blockedDeleteRes.data.error, '2 applications still in progress');
+
+    // Finalize all applications as Selected / Rejected and issue offer to student1
+    await request(`/api/applications/${app1Id}/status`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${comp.token}` },
+      body: JSON.stringify({ status: 'Selected' })
+    });
+    await request(`/api/applications/${app2Id}/status`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${comp.token}` },
+      body: JSON.stringify({ status: 'Rejected' })
+    });
+
+    const offerRes = await request(`/api/applications/${app1Id}/offer`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${comp.token}` }
+    });
+    assert.equal(offerRes.status, 201);
+    const offer = offerRes.data.offer;
+    const offerFilePath = path.join(tempDir, 'uploads', offer.filename);
+    assert.ok(fs.existsSync(offerFilePath));
+
+    // Now deletion is allowed
+    const companiesListAllowed = await request('/api/companies', {
+      headers: { Authorization: `Bearer ${placementToken}` }
+    });
+    const listedAllowed = companiesListAllowed.data.companies.find((c) => c.id === comp.companyId);
+    assert.equal(listedAllowed.can_delete, true);
+
+    const deleteRes = await request(`/api/companies/${comp.companyId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${placementToken}` },
+      body: JSON.stringify({ reason: 'End of recruitment cycle' })
+    });
+    assert.equal(deleteRes.status, 200);
+    assert.equal(deleteRes.data.log.company_name, 'Orbit Dynamics');
+    assert.equal(deleteRes.data.log.reason, 'End of recruitment cycle');
+
+    // Company account, record, jobs, and applications are removed
+    const companyLoginAfterDelete = await request('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        email: 'tarun@orbitdyn.test',
+        password: 'Password123'
+      })
+    });
+    assert.equal(companyLoginAfterDelete.status, 401);
+
+    const remainingJob = db.prepare('SELECT id FROM jobs WHERE id = ?').get(jobId);
+    assert.equal(remainingJob, undefined);
+    const remainingApp = db.prepare('SELECT id FROM applications WHERE id = ?').get(app1Id);
+    assert.equal(remainingApp, undefined);
+
+    // Student still sees and can download their offer letter, and file remains in uploads
+    assert.ok(fs.existsSync(offerFilePath));
+    const studentOffersRes = await request('/api/offers', {
+      headers: { Authorization: `Bearer ${student1.token}` }
+    });
+    assert.equal(studentOffersRes.status, 200);
+    const preservedOffer = studentOffersRes.data.offers.find((o) => o.id === offer.id);
+    assert.ok(preservedOffer);
+    assert.equal(preservedOffer.company, 'Orbit Dynamics');
+    assert.equal(preservedOffer.job_title, 'Systems Analyst');
+
+    const downloadPreservedRes = await request(`/api/offers/${offer.id}/download`, {
+      headers: { Authorization: `Bearer ${student1.token}` }
+    });
+    assert.equal(downloadPreservedRes.status, 200);
+    assert.ok(downloadPreservedRes.data.includes('Orbit Dynamics'));
+    assert.ok(downloadPreservedRes.data.includes('Systems Analyst'));
+
+    // Deletion history log is recorded
+    const logRes = await request('/api/deletion-log', {
+      headers: { Authorization: `Bearer ${placementToken}` }
+    });
+    assert.equal(logRes.status, 200);
+    assert.ok(
+      logRes.data.logs.some(
+        (entry) =>
+          entry.company_name === 'Orbit Dynamics' &&
+          entry.reason === 'End of recruitment cycle'
+      )
+    );
+  });
 });

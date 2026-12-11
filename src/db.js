@@ -65,7 +65,7 @@ function initDb(dbPath = DEFAULT_DB_PATH) {
       allowed_branch TEXT NOT NULL,
       max_backlogs INTEGER NOT NULL DEFAULT 0,
       last_date TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'deactivated')),
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'deactivated', 'closed')),
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (company_id) REFERENCES companies(id) ON DELETE CASCADE
     );
@@ -83,12 +83,85 @@ function initDb(dbPath = DEFAULT_DB_PATH) {
 
     CREATE TABLE IF NOT EXISTS offers (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      application_id INTEGER NOT NULL UNIQUE,
+      application_id INTEGER UNIQUE,
+      student_id INTEGER NOT NULL,
+      company_name TEXT NOT NULL,
+      job_title TEXT NOT NULL,
       filename TEXT NOT NULL,
       issued_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (application_id) REFERENCES applications(id) ON DELETE CASCADE
+      FOREIGN KEY (application_id) REFERENCES applications(id) ON DELETE SET NULL,
+      FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS deletion_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_name TEXT NOT NULL,
+      deleted_by TEXT NOT NULL,
+      deleted_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      reason TEXT NOT NULL DEFAULT ''
     );
   `);
+
+  const offersCols = db.prepare('PRAGMA table_info(offers)').all();
+  if (!offersCols.some((col) => col.name === 'company_name')) {
+    db.pragma('foreign_keys = OFF');
+    const migrateTx = db.transaction(() => {
+      db.exec(`
+        ALTER TABLE offers RENAME TO offers_old;
+        CREATE TABLE offers (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          application_id INTEGER UNIQUE,
+          student_id INTEGER NOT NULL,
+          company_name TEXT NOT NULL,
+          job_title TEXT NOT NULL,
+          filename TEXT NOT NULL,
+          issued_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (application_id) REFERENCES applications(id) ON DELETE SET NULL,
+          FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+        );
+        INSERT INTO offers (id, application_id, student_id, company_name, job_title, filename, issued_at)
+        SELECT o.id, o.application_id, a.student_id, c.company_name, j.title, o.filename, o.issued_at
+        FROM offers_old o
+        JOIN applications a ON o.application_id = a.id
+        JOIN jobs j ON a.job_id = j.id
+        JOIN companies c ON j.company_id = c.id;
+        DROP TABLE offers_old;
+      `);
+    });
+    migrateTx();
+    db.pragma('foreign_keys = ON');
+  }
+
+  const jobsTableSql = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'jobs'")
+    .get();
+  if (jobsTableSql && jobsTableSql.sql && !jobsTableSql.sql.includes("'closed'")) {
+    db.pragma('foreign_keys = OFF');
+    const migrateJobsTx = db.transaction(() => {
+      db.exec(`
+        ALTER TABLE jobs RENAME TO jobs_old;
+        CREATE TABLE jobs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          company_id INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL,
+          min_cgpa REAL NOT NULL,
+          allowed_branch TEXT NOT NULL,
+          max_backlogs INTEGER NOT NULL DEFAULT 0,
+          last_date TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'deactivated', 'closed')),
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (company_id) REFERENCES companies(id) ON DELETE CASCADE
+        );
+        INSERT INTO jobs (id, company_id, title, description, min_cgpa, allowed_branch, max_backlogs, last_date, status, created_at)
+        SELECT id, company_id, title, description, min_cgpa, allowed_branch, max_backlogs, last_date, status, created_at
+        FROM jobs_old;
+        DROP TABLE jobs_old;
+      `);
+    });
+    migrateJobsTx();
+    db.pragma('foreign_keys = ON');
+  }
 
   return db;
 }
