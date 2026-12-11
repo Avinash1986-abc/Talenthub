@@ -1,16 +1,30 @@
 (() => {
   const TOKEN_KEY = 'talenthub_token';
+  const USER_KEY = 'talenthub_user';
 
   function getToken() {
-    return localStorage.getItem(TOKEN_KEY);
+    return sessionStorage.getItem(TOKEN_KEY);
   }
 
-  function setToken(token) {
-    localStorage.setItem(TOKEN_KEY, token);
+  function getStoredUser() {
+    try {
+      const raw = sessionStorage.getItem(USER_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch (_) {
+      return null;
+    }
   }
 
-  function clearToken() {
-    localStorage.removeItem(TOKEN_KEY);
+  function setSession(token, user) {
+    sessionStorage.setItem(TOKEN_KEY, token);
+    if (user) {
+      sessionStorage.setItem(USER_KEY, JSON.stringify(user));
+    }
+  }
+
+  function clearSession() {
+    sessionStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(USER_KEY);
   }
 
   function escapeHtml(value) {
@@ -93,7 +107,7 @@
           method: 'POST',
           body: JSON.stringify({ email, password })
         });
-        setToken(result.token);
+        setSession(result.token, result.user);
         window.location.href = '/dashboard.html';
       } catch (err) {
         showAlert(err.message);
@@ -739,17 +753,18 @@
     const logoutBtn = document.getElementById('logout-btn');
     if (logoutBtn) {
       logoutBtn.addEventListener('click', () => {
-        clearToken();
+        clearSession();
         window.location.href = '/index.html';
       });
     }
 
-    let user;
+    let user = getStoredUser();
     try {
       const me = await apiRequest('/api/auth/me');
       user = me.user;
+      setSession(getToken(), user);
     } catch (err) {
-      clearToken();
+      clearSession();
       window.location.href = '/index.html';
       return;
     }

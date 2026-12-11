@@ -12,16 +12,14 @@ describe('Talent Hub functional tests', () => {
   let db;
   let server;
   let baseUrl;
-  let seededJobIds;
+  let placementToken;
 
   before(async () => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'talenthub-test-'));
-    const dbPath = path.join(tempDir, 'talenthub.db');
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'talenthub-uploads-'));
     const uploadsDir = path.join(tempDir, 'uploads');
 
-    db = initDb(dbPath);
-    const seedResult = seedDatabase(db, uploadsDir);
-    seededJobIds = seedResult.jobs;
+    db = initDb(':memory:');
+    seedDatabase(db);
 
     const app = createApp({ db, uploadsDir });
     await new Promise((resolve) => {
@@ -31,6 +29,16 @@ describe('Talent Hub functional tests', () => {
         resolve();
       });
     });
+
+    const placementLogin = await request('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        email: process.env.PLACEMENT_EMAIL || 'placement@talenthub.test',
+        password: process.env.PLACEMENT_PASSWORD || 'Placement@123'
+      })
+    });
+    assert.equal(placementLogin.status, 200);
+    placementToken = placementLogin.data.token;
   });
 
   after(async () => {
@@ -59,12 +67,49 @@ describe('Talent Hub functional tests', () => {
     return { status: res.status, headers: res.headers, data };
   }
 
+  async function registerAndLoginStudent({ name, email, password = 'Password123', branch, cgpa, backlogs, phone }) {
+    const reg = await request('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ name, email, password, branch, cgpa, backlogs, phone })
+    });
+    assert.equal(reg.status, 201);
+
+    const login = await request('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password })
+    });
+    assert.equal(login.status, 200);
+    return { token: login.data.token, user: login.data.user };
+  }
+
+  async function registerAndApproveCompany({ company_name, name, email, password = 'Password123', website, phone }) {
+    const reg = await request('/api/auth/register-company', {
+      method: 'POST',
+      body: JSON.stringify({ company_name, name, email, password, website, phone })
+    });
+    assert.equal(reg.status, 201);
+
+    const approve = await request(`/api/companies/${reg.data.company.id}/status`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${placementToken}` },
+      body: JSON.stringify({ status: 'active' })
+    });
+    assert.equal(approve.status, 200);
+
+    const login = await request('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password })
+    });
+    assert.equal(login.status, 200);
+    return { token: login.data.token, user: login.data.user, companyId: reg.data.company.id };
+  }
+
   it('rejects unauthenticated access to protected endpoints', async () => {
     const endpoints = [
       '/api/auth/me',
       '/api/jobs',
       '/api/students/profile',
-      `/api/jobs/${seededJobIds[0]}/eligibility`,
+      '/api/jobs/1/eligibility',
       '/api/students?branch=CSE',
       '/api/offers',
       '/api/offers/1/download'
@@ -170,28 +215,61 @@ describe('Talent Hub functional tests', () => {
   });
 
   it('checks job eligibility accurately with rule checks and reasons', async () => {
-    const loginRes = await request('/api/auth/login', {
+    const comp = await registerAndApproveCompany({
+      company_name: 'Pulse Systems',
+      name: 'Maya Sen',
+      email: 'maya@pulsesystems.test',
+      website: 'https://pulsesystems.test',
+      phone: '9811111111'
+    });
+
+    const cseJobRes = await request('/api/jobs', {
       method: 'POST',
+      headers: { Authorization: `Bearer ${comp.token}` },
       body: JSON.stringify({
-        email: 'asha@student.test',
-        password: 'Student@123'
+        title: 'Software Engineer',
+        description: 'Backend API development.',
+        min_cgpa: 7.5,
+        allowed_branch: 'CSE',
+        max_backlogs: 0,
+        last_date: '2027-08-31'
       })
     });
-    assert.equal(loginRes.status, 200);
-    const token = loginRes.data.token;
+    assert.equal(cseJobRes.status, 201);
 
-    // Seeded job 1: Software Engineer (CSE, min_cgpa 7.5, max_backlogs 0) -> eligible for Asha
-    const eligibleRes = await request(`/api/jobs/${seededJobIds[0]}/eligibility`, {
-      headers: { Authorization: `Bearer ${token}` }
+    const eceJobRes = await request('/api/jobs', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${comp.token}` },
+      body: JSON.stringify({
+        title: 'Embedded Engineer',
+        description: 'Firmware design.',
+        min_cgpa: 7.5,
+        allowed_branch: 'ECE',
+        max_backlogs: 1,
+        last_date: '2027-08-31'
+      })
+    });
+    assert.equal(eceJobRes.status, 201);
+
+    const student = await registerAndLoginStudent({
+      name: 'Asha Verma',
+      email: 'asha.elig@student.test',
+      branch: 'CSE',
+      cgpa: 8.7,
+      backlogs: 0,
+      phone: '9876543210'
+    });
+
+    const eligibleRes = await request(`/api/jobs/${cseJobRes.data.job.id}/eligibility`, {
+      headers: { Authorization: `Bearer ${student.token}` }
     });
     assert.equal(eligibleRes.status, 200);
     assert.equal(eligibleRes.data.eligible, true);
     assert.equal(eligibleRes.data.checks.length, 3);
     assert.ok(eligibleRes.data.checks.every((c) => c.passed === true));
 
-    // Seeded job 3: Embedded Systems Engineer (ECE, min_cgpa 7.5, max_backlogs 1) -> ineligible for Asha (CSE)
-    const ineligibleRes = await request(`/api/jobs/${seededJobIds[2]}/eligibility`, {
-      headers: { Authorization: `Bearer ${token}` }
+    const ineligibleRes = await request(`/api/jobs/${eceJobRes.data.job.id}/eligibility`, {
+      headers: { Authorization: `Bearer ${student.token}` }
     });
     assert.equal(ineligibleRes.status, 200);
     assert.equal(ineligibleRes.data.eligible, false);
@@ -217,17 +295,7 @@ describe('Talent Hub functional tests', () => {
     assert.equal(companyRegRes.data.user.status, 'pending');
     const newCompanyId = companyRegRes.data.company.id;
 
-    // Pending seeded company and newly registered company cannot log in
-    const pendingSeededLogin = await request('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({
-        email: 'pending@orbit.test',
-        password: 'Company@123'
-      })
-    });
-    assert.equal(pendingSeededLogin.status, 403);
-    assert.ok(pendingSeededLogin.data.error.toLowerCase().includes('pending'));
-
+    // Pending company cannot log in
     const pendingNewLogin = await request('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({
@@ -239,16 +307,6 @@ describe('Talent Hub functional tests', () => {
     assert.ok(pendingNewLogin.data.error.toLowerCase().includes('pending'));
 
     // Placement cell approves Nova Robotics
-    const placementLogin = await request('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({
-        email: 'placement@talenthub.test',
-        password: 'Placement@123'
-      })
-    });
-    assert.equal(placementLogin.status, 200);
-    const placementToken = placementLogin.data.token;
-
     const approveRes = await request(`/api/companies/${newCompanyId}/status`, {
       method: 'PATCH',
       headers: { Authorization: `Bearer ${placementToken}` },
@@ -271,20 +329,39 @@ describe('Talent Hub functional tests', () => {
   });
 
   it('handles company job creation, student applications, status updates, offer issuance, and download', async () => {
-    const companyLogin = await request('/api/auth/login', {
+    const acme = await registerAndApproveCompany({
+      company_name: 'Acme Corp',
+      name: 'Rohan Mehta',
+      email: 'rohan@acme-corp.test',
+      website: 'https://acme-corp.test',
+      phone: '9800000001'
+    });
+
+    const otherCompany = await registerAndApproveCompany({
+      company_name: 'Vertex Systems',
+      name: 'Sneha Kapoor',
+      email: 'sneha@vertex.test',
+      website: 'https://vertex.test',
+      phone: '9800000002'
+    });
+
+    await request('/api/jobs', {
       method: 'POST',
+      headers: { Authorization: `Bearer ${otherCompany.token}` },
       body: JSON.stringify({
-        email: 'company@acme.test',
-        password: 'Company@123'
+        title: 'Other Company Role',
+        description: 'Should not appear in Acme job list.',
+        min_cgpa: 6.5,
+        allowed_branch: 'ALL',
+        max_backlogs: 2,
+        last_date: '2027-09-30'
       })
     });
-    assert.equal(companyLogin.status, 200);
-    const companyToken = companyLogin.data.token;
 
     // Company creates a new job (requires CSE, CGPA >= 8.0, backlogs <= 0)
     const createJobRes = await request('/api/jobs', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${companyToken}` },
+      headers: { Authorization: `Bearer ${acme.token}` },
       body: JSON.stringify({
         title: 'Platform Engineer',
         description: 'Build reliable distributed services.',
@@ -301,24 +378,25 @@ describe('Talent Hub functional tests', () => {
 
     // Company sees only its own jobs
     const companyJobsRes = await request('/api/jobs', {
-      headers: { Authorization: `Bearer ${companyToken}` }
+      headers: { Authorization: `Bearer ${acme.token}` }
     });
     assert.equal(companyJobsRes.status, 200);
+    assert.equal(companyJobsRes.data.jobs.length, 1);
     assert.ok(companyJobsRes.data.jobs.every((j) => j.company === 'Acme Corp'));
 
-    // Eligible student (Asha: CSE, 8.7 CGPA, 0 backlogs) applies
-    const ashaLogin = await request('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({
-        email: 'asha@student.test',
-        password: 'Student@123'
-      })
+    // Eligible student applies
+    const asha = await registerAndLoginStudent({
+      name: 'Asha Verma',
+      email: 'asha.apply@student.test',
+      branch: 'CSE',
+      cgpa: 8.7,
+      backlogs: 0,
+      phone: '9876543210'
     });
-    const ashaToken = ashaLogin.data.token;
 
     const applyRes = await request(`/api/jobs/${newJob.id}/apply`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${ashaToken}` }
+      headers: { Authorization: `Bearer ${asha.token}` }
     });
     assert.equal(applyRes.status, 201);
     assert.equal(applyRes.data.application.status, 'Applied');
@@ -327,27 +405,28 @@ describe('Talent Hub functional tests', () => {
     // Duplicate apply rejected
     const duplicateApplyRes = await request(`/api/jobs/${newJob.id}/apply`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${ashaToken}` }
+      headers: { Authorization: `Bearer ${asha.token}` }
     });
     assert.equal(duplicateApplyRes.status, 409);
 
-    // Ineligible student (Karthik: ECE, 6.8 CGPA, 2 backlogs) rejected
-    const karthikLogin = await request('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({
-        email: 'karthik@student.test',
-        password: 'Student@123'
-      })
+    // Ineligible student rejected
+    const karthik = await registerAndLoginStudent({
+      name: 'Karthik Iyer',
+      email: 'karthik.apply@student.test',
+      branch: 'ECE',
+      cgpa: 6.8,
+      backlogs: 2,
+      phone: '9876543213'
     });
     const ineligibleApplyRes = await request(`/api/jobs/${newJob.id}/apply`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${karthikLogin.data.token}` }
+      headers: { Authorization: `Bearer ${karthik.token}` }
     });
     assert.equal(ineligibleApplyRes.status, 400);
 
     // Company views applicants for its job
     const applicantsRes = await request(`/api/jobs/${newJob.id}/applications`, {
-      headers: { Authorization: `Bearer ${companyToken}` }
+      headers: { Authorization: `Bearer ${acme.token}` }
     });
     assert.equal(applicantsRes.status, 200);
     assert.equal(applicantsRes.data.applications.length, 1);
@@ -356,7 +435,7 @@ describe('Talent Hub functional tests', () => {
     // Company changes status to Shortlisted, then Selected
     const shortlistRes = await request(`/api/applications/${applicationId}/status`, {
       method: 'PATCH',
-      headers: { Authorization: `Bearer ${companyToken}` },
+      headers: { Authorization: `Bearer ${acme.token}` },
       body: JSON.stringify({ status: 'Shortlisted' })
     });
     assert.equal(shortlistRes.status, 200);
@@ -364,7 +443,7 @@ describe('Talent Hub functional tests', () => {
 
     const selectRes = await request(`/api/applications/${applicationId}/status`, {
       method: 'PATCH',
-      headers: { Authorization: `Bearer ${companyToken}` },
+      headers: { Authorization: `Bearer ${acme.token}` },
       body: JSON.stringify({ status: 'Selected' })
     });
     assert.equal(selectRes.status, 200);
@@ -373,7 +452,7 @@ describe('Talent Hub functional tests', () => {
     // Company issues an offer letter for Selected application
     const issueOfferRes = await request(`/api/applications/${applicationId}/offer`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${companyToken}` }
+      headers: { Authorization: `Bearer ${acme.token}` }
     });
     assert.equal(issueOfferRes.status, 201);
     const issuedOffer = issueOfferRes.data.offer;
@@ -381,59 +460,57 @@ describe('Talent Hub functional tests', () => {
 
     // Student lists and downloads the newly issued offer
     const ashaOffersRes = await request('/api/offers', {
-      headers: { Authorization: `Bearer ${ashaToken}` }
+      headers: { Authorization: `Bearer ${asha.token}` }
     });
     assert.equal(ashaOffersRes.status, 200);
     assert.ok(ashaOffersRes.data.offers.some((o) => o.id === issuedOffer.id));
 
     const downloadRes = await request(`/api/offers/${issuedOffer.id}/download`, {
-      headers: { Authorization: `Bearer ${ashaToken}` }
+      headers: { Authorization: `Bearer ${asha.token}` }
     });
     assert.equal(downloadRes.status, 200);
     assert.ok(downloadRes.data.includes('Asha Verma'));
     assert.ok(downloadRes.data.includes('Platform Engineer'));
 
     // Another student cannot download Asha's offer
-    const vikramLogin = await request('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({
-        email: 'vikram@student.test',
-        password: 'Student@123'
-      })
-    });
     const deniedDownload = await request(`/api/offers/${issuedOffer.id}/download`, {
-      headers: { Authorization: `Bearer ${vikramLogin.data.token}` }
+      headers: { Authorization: `Bearer ${karthik.token}` }
     });
     assert.equal(deniedDownload.status, 403);
   });
 
-  it('supports company and placement cell student search, placement summary, and deactivation', async () => {
-    const placementLogin = await request('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({
-        email: 'placement@talenthub.test',
-        password: 'Placement@123'
-      })
+  it('supports student search, placement summary, job deactivation, and safe idempotent seeding', async () => {
+    const eceStudent = await registerAndLoginStudent({
+      name: 'Neha Kulkarni',
+      email: 'neha.search@student.test',
+      branch: 'ECE',
+      cgpa: 8.3,
+      backlogs: 0,
+      phone: '9876543212'
     });
-    assert.equal(placementLogin.status, 200);
-    const placementToken = placementLogin.data.token;
 
     const summaryRes = await request('/api/placement/summary', {
       headers: { Authorization: `Bearer ${placementToken}` }
     });
     assert.equal(summaryRes.status, 200);
-    assert.ok(summaryRes.data.counts.students >= 4);
-    assert.ok(summaryRes.data.counts.jobs >= 4);
+    assert.ok(summaryRes.data.counts.students >= 1);
+    assert.ok(summaryRes.data.counts.jobs >= 1);
 
     const eceSearchRes = await request('/api/students?branch=ECE', {
       headers: { Authorization: `Bearer ${placementToken}` }
     });
     assert.equal(eceSearchRes.status, 200);
-    assert.equal(eceSearchRes.data.students.length, 2);
+    assert.ok(eceSearchRes.data.students.length >= 1);
     assert.ok(eceSearchRes.data.students.every((s) => s.branch === 'ECE'));
 
-    // Placement cell can deactivate a job
-    const deactivateJobRes = await request(`/api/jobs/${seededJobIds[3]}/status`, {
+    // Placement cell can deactivate an existing job
+    const allJobsRes = await request('/api/jobs', {
+      headers: { Authorization: `Bearer ${placementToken}` }
+    });
+    assert.equal(allJobsRes.status, 200);
+    const targetJobId = allJobsRes.data.jobs[0].id;
+
+    const deactivateJobRes = await request(`/api/jobs/${targetJobId}/status`, {
       method: 'PATCH',
       headers: { Authorization: `Bearer ${placementToken}` },
       body: JSON.stringify({ status: 'deactivated' })
@@ -442,21 +519,21 @@ describe('Talent Hub functional tests', () => {
     assert.equal(deactivateJobRes.data.job.status, 'deactivated');
 
     // Students cannot search other students or view placement summary
-    const ashaLogin = await request('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({
-        email: 'asha@student.test',
-        password: 'Student@123'
-      })
-    });
     const forbiddenSearchRes = await request('/api/students?branch=CSE', {
-      headers: { Authorization: `Bearer ${ashaLogin.data.token}` }
+      headers: { Authorization: `Bearer ${eceStudent.token}` }
     });
     assert.equal(forbiddenSearchRes.status, 403);
 
     const forbiddenSummaryRes = await request('/api/placement/summary', {
-      headers: { Authorization: `Bearer ${ashaLogin.data.token}` }
+      headers: { Authorization: `Bearer ${eceStudent.token}` }
     });
     assert.equal(forbiddenSummaryRes.status, 403);
+
+    // Re-running seedDatabase does not delete existing users or data
+    const userCountBefore = db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
+    const secondSeed = seedDatabase(db);
+    assert.equal(secondSeed.created, false);
+    const userCountAfter = db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
+    assert.equal(userCountAfter, userCountBefore);
   });
 });
