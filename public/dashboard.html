@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Talent Hub - Dashboard</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body data-page="dashboard">
+  <nav class="navbar">
+    <div class="nav-container">
+      <a href="/dashboard.html" class="brand">
+        <span class="brand-mark">TH</span>
+        <span>Talent Hub</span>
+      </a>
+      <div class="nav-user">
+        <div class="user-info">
+          <span id="user-name" class="user-name">Loading...</span>
+          <span id="user-role" class="role-badge">...</span>
+        </div>
+        <button id="logout-btn" class="btn btn-outline btn-sm" type="button">Logout</button>
+      </div>
+    </div>
+  </nav>
+
+  <main class="container">
+    <header class="page-header">
+      <h1 id="dashboard-heading">Placement Dashboard</h1>
+      <p id="dashboard-subtitle" class="subtitle">Manage your campus placement activities in one place.</p>
+    </header>
+
+    <div id="alert-box" class="alert hidden" role="alert"></div>
+
+    <!-- Student Workspace -->
+    <section id="student-section" class="dashboard-grid hidden">
+      <article class="card">
+        <div class="card-top">
+          <h2>My Profile</h2>
+          <span class="pill">Student</span>
+        </div>
+        <div id="profile-details" class="profile-grid">
+          <p class="muted">Loading profile...</p>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-top">
+          <h2>Eligibility Check</h2>
+          <span class="pill">Instant</span>
+        </div>
+        <p class="card-desc">Select a job opening to check whether you meet all placement criteria.</p>
+        <div class="inline-form">
+          <select id="eligibility-job-select" aria-label="Select a job">
+            <option value="">Select a job...</option>
+          </select>
+          <button id="check-eligibility-btn" class="btn btn-primary" type="button">Check Eligibility</button>
+        </div>
+        <div id="eligibility-result" class="eligibility-box hidden"></div>
+      </article>
+
+      <article class="card card-span-2">
+        <div class="card-top">
+          <h2>My Offer Letters</h2>
+          <span id="offers-count" class="pill">0 Offers</span>
+        </div>
+        <div id="offers-list" class="offers-list">
+          <p class="muted">Loading offer letters...</p>
+        </div>
+      </article>
+    </section>
+
+    <!-- Recruiter & Admin Workspace -->
+    <section id="staff-section" class="dashboard-grid hidden">
+      <article class="card">
+        <div class="card-top">
+          <h2>Post a New Job</h2>
+          <span class="pill">Hiring</span>
+        </div>
+        <form id="create-job-form" class="form-stack" novalidate>
+          <div class="form-group">
+            <label for="job-title">Job Title</label>
+            <input type="text" id="job-title" name="title" placeholder="Software Engineer" required />
+          </div>
+          <div class="form-group">
+            <label for="job-company">Company Name</label>
+            <input type="text" id="job-company" name="company" placeholder="Acme Corp" required />
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="job-min-cgpa">Minimum CGPA</label>
+              <input type="number" id="job-min-cgpa" name="min_cgpa" step="0.1" min="0" max="10" placeholder="7.5" required />
+            </div>
+            <div class="form-group">
+              <label for="job-max-backlogs">Max Backlogs</label>
+              <input type="number" id="job-max-backlogs" name="max_backlogs" step="1" min="0" value="0" required />
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="job-allowed-branch">Allowed Branch</label>
+            <input type="text" id="job-allowed-branch" name="allowed_branch" placeholder="CSE, ECE or ALL" required />
+          </div>
+          <button type="submit" class="btn btn-primary">Create Job</button>
+        </form>
+      </article>
+
+      <article class="card">
+        <div class="card-top">
+          <h2>Student Search</h2>
+          <span class="pill">Directory</span>
+        </div>
+        <p class="card-desc">Filter registered students by branch to review candidate profiles.</p>
+        <form id="student-search-form" class="inline-form">
+          <input type="text" id="branch-search-input" name="branch" placeholder="Enter branch (e.g. CSE, ECE)" aria-label="Search students by branch" />
+          <button type="submit" class="btn btn-primary">Search</button>
+          <button id="clear-search-btn" type="button" class="btn btn-outline">All</button>
+        </form>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Branch</th>
+                <th>CGPA</th>
+                <th>Backlogs</th>
+                <th>Phone</th>
+              </tr>
+            </thead>
+            <tbody id="students-table-body">
+              <tr>
+                <td colspan="5" class="muted">Loading students...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- Job Listings (All Roles) -->
+    <section class="card jobs-section">
+      <div class="card-top">
+        <h2>Open Job Positions</h2>
+        <span id="jobs-count" class="pill">0 Jobs</span>
+      </div>
+      <div id="jobs-list" class="jobs-grid">
+        <p class="muted">Loading jobs...</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="/js/app.js"></script>
+</body>
+</html>
