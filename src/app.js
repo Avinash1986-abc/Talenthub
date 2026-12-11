@@ -6,15 +6,66 @@ const {
   hashPassword,
   comparePassword,
   generateToken,
-  authenticateToken,
+  createAuthenticateToken,
   requireRole
 } = require('./auth');
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const DEFAULT_UPLOADS_DIR = process.env.UPLOADS_DIR || path.join(__dirname, '..', 'uploads');
+
+function evaluateEligibility(student, job) {
+  const cgpaPassed = student.cgpa >= job.min_cgpa;
+  const allowedBranches = job.allowed_branch
+    .split(',')
+    .map((item) => item.trim().toUpperCase())
+    .filter(Boolean);
+  const studentBranch = student.branch.trim().toUpperCase();
+  const branchPassed = allowedBranches.includes('ALL') || allowedBranches.includes(studentBranch);
+  const backlogsPassed = student.backlogs <= job.max_backlogs;
+
+  const checks = [
+    {
+      rule: 'cgpa',
+      label: 'Minimum CGPA',
+      passed: cgpaPassed,
+      message: cgpaPassed
+        ? `CGPA ${student.cgpa} meets minimum requirement of ${job.min_cgpa}`
+        : `CGPA ${student.cgpa} is below minimum requirement of ${job.min_cgpa}`
+    },
+    {
+      rule: 'branch',
+      label: 'Allowed Branch',
+      passed: branchPassed,
+      message: branchPassed
+        ? `Branch ${studentBranch} is in allowed branches (${job.allowed_branch})`
+        : `Branch ${studentBranch} is not in allowed branches (${job.allowed_branch})`
+    },
+    {
+      rule: 'backlogs',
+      label: 'Maximum Backlogs',
+      passed: backlogsPassed,
+      message: backlogsPassed
+        ? `Backlogs (${student.backlogs}) within limit of ${job.max_backlogs}`
+        : `Backlogs (${student.backlogs}) exceed limit of ${job.max_backlogs}`
+    }
+  ];
+
+  const eligible = cgpaPassed && branchPassed && backlogsPassed;
+  const reasons = checks.map((c) => c.message);
+  const failureReasons = checks.filter((c) => !c.passed).map((c) => c.message);
+
+  return {
+    eligible,
+    checks,
+    reasons,
+    failureReasons
+  };
+}
 
 function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
   const database = db || initDb();
+  const authenticateToken = createAuthenticateToken(database);
   const app = express();
 
   fs.mkdirSync(uploadsDir, { recursive: true });
@@ -65,8 +116,8 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
 
     const registerTransaction = database.transaction(() => {
       const userResult = database
-        .prepare('INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, ?)')
-        .run(cleanName, cleanEmail, passwordHash, 'student');
+        .prepare('INSERT INTO users (name, email, password_hash, role, status) VALUES (?, ?, ?, ?, ?)')
+        .run(cleanName, cleanEmail, passwordHash, 'student', 'active');
 
       const userId = userResult.lastInsertRowid;
 
@@ -78,7 +129,8 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
         id: Number(userId),
         name: cleanName,
         email: cleanEmail,
-        role: 'student'
+        role: 'student',
+        status: 'active'
       };
     });
 
@@ -86,6 +138,78 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
     return res.status(201).json({
       message: 'Registration successful. You can now sign in.',
       user
+    });
+  });
+
+  app.post('/api/auth/register-company', (req, res) => {
+    const { company_name, name, email, password, website, phone } = req.body || {};
+
+    const cleanCompanyName = typeof company_name === 'string' ? company_name.trim() : '';
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const cleanWebsite = typeof website === 'string' ? website.trim() : '';
+    const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
+
+    if (!cleanCompanyName) {
+      return res.status(400).json({ error: 'Company name is required' });
+    }
+    if (!cleanName) {
+      return res.status(400).json({ error: 'Contact person name is required' });
+    }
+    if (!EMAIL_REGEX.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Please enter a valid email address' });
+    }
+    if (typeof password !== 'string' || password.length < 8) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters long' });
+    }
+    if (!cleanWebsite) {
+      return res.status(400).json({ error: 'Company website is required' });
+    }
+    if (!cleanPhone) {
+      return res.status(400).json({ error: 'Phone number is required' });
+    }
+
+    const existing = database
+      .prepare('SELECT id FROM users WHERE LOWER(email) = ?')
+      .get(cleanEmail);
+    if (existing) {
+      return res.status(409).json({ error: 'An account with this email already exists' });
+    }
+
+    const passwordHash = hashPassword(password);
+
+    const registerCompanyTx = database.transaction(() => {
+      const userResult = database
+        .prepare('INSERT INTO users (name, email, password_hash, role, status) VALUES (?, ?, ?, ?, ?)')
+        .run(cleanName, cleanEmail, passwordHash, 'company', 'pending');
+
+      const userId = Number(userResult.lastInsertRowid);
+
+      const companyResult = database
+        .prepare('INSERT INTO companies (user_id, company_name, website, phone) VALUES (?, ?, ?, ?)')
+        .run(userId, cleanCompanyName, cleanWebsite, cleanPhone);
+
+      return {
+        user: {
+          id: userId,
+          name: cleanName,
+          email: cleanEmail,
+          role: 'company',
+          status: 'pending'
+        },
+        company: {
+          id: Number(companyResult.lastInsertRowid),
+          company_name: cleanCompanyName,
+          website: cleanWebsite,
+          phone: cleanPhone
+        }
+      };
+    });
+
+    const created = registerCompanyTx();
+    return res.status(201).json({
+      message: 'Company registration submitted. Your account is pending placement cell approval.',
+      ...created
     });
   });
 
@@ -98,11 +222,37 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
     }
 
     const user = database
-      .prepare('SELECT id, name, email, password_hash, role FROM users WHERE LOWER(email) = ?')
+      .prepare('SELECT id, name, email, password_hash, role, status FROM users WHERE LOWER(email) = ?')
       .get(cleanEmail);
 
     if (!user || !comparePassword(password, user.password_hash)) {
       return res.status(401).json({ error: 'Invalid email or password' });
+    }
+
+    if (user.status === 'pending') {
+      return res.status(403).json({
+        error: 'Your company account is pending approval by the placement cell.'
+      });
+    }
+    if (user.status === 'rejected') {
+      return res.status(403).json({
+        error: 'Your company registration was rejected by the placement cell.'
+      });
+    }
+    if (user.status === 'deactivated') {
+      return res.status(403).json({
+        error: 'Your account has been deactivated by the placement cell.'
+      });
+    }
+
+    let companyName = null;
+    if (user.role === 'company') {
+      const comp = database
+        .prepare('SELECT company_name FROM companies WHERE user_id = ?')
+        .get(user.id);
+      if (comp) {
+        companyName = comp.company_name;
+      }
     }
 
     const token = generateToken(user);
@@ -112,29 +262,111 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
         id: user.id,
         name: user.name,
         email: user.email,
-        role: user.role
+        role: user.role,
+        status: user.status,
+        ...(companyName ? { company_name: companyName } : {})
       }
     });
   });
 
   app.get('/api/auth/me', authenticateToken, (req, res) => {
+    let companyName = null;
+    if (req.user.role === 'company') {
+      const comp = database
+        .prepare('SELECT company_name FROM companies WHERE user_id = ?')
+        .get(req.user.id);
+      if (comp) {
+        companyName = comp.company_name;
+      }
+    }
+
     return res.json({
       user: {
         id: req.user.id,
         name: req.user.name,
         email: req.user.email,
-        role: req.user.role
+        role: req.user.role,
+        status: req.user.status,
+        ...(companyName ? { company_name: companyName } : {})
       }
     });
   });
 
   app.get('/api/jobs', authenticateToken, (req, res) => {
+    if (req.user.role === 'student') {
+      const student = database
+        .prepare('SELECT id, branch, cgpa, backlogs FROM students WHERE user_id = ?')
+        .get(req.user.id);
+
+      const rawJobs = database
+        .prepare(
+          `SELECT j.id, j.company_id, j.title, j.description, j.min_cgpa, j.allowed_branch,
+                  j.max_backlogs, j.last_date, j.status, j.created_at,
+                  c.company_name AS company
+           FROM jobs j
+           JOIN companies c ON j.company_id = c.id
+           JOIN users u ON c.user_id = u.id
+           WHERE j.status = 'active' AND u.status = 'active'
+           ORDER BY j.id DESC`
+        )
+        .all();
+
+      const appRows = student
+        ? database
+            .prepare('SELECT id, job_id, status FROM applications WHERE student_id = ?')
+            .all(student.id)
+        : [];
+      const appByJob = new Map(appRows.map((a) => [a.job_id, a]));
+
+      const jobs = rawJobs.map((job) => {
+        const evalResult = student ? evaluateEligibility(student, job) : { eligible: false, failureReasons: [] };
+        const existingApp = appByJob.get(job.id);
+        return {
+          ...job,
+          eligible: evalResult.eligible,
+          ineligible_reason: evalResult.failureReasons[0] || '',
+          applied: Boolean(existingApp),
+          application_status: existingApp ? existingApp.status : null
+        };
+      });
+
+      return res.json({ jobs });
+    }
+
+    if (req.user.role === 'company') {
+      const company = database
+        .prepare('SELECT id, company_name FROM companies WHERE user_id = ?')
+        .get(req.user.id);
+
+      if (!company) {
+        return res.status(404).json({ error: 'Company profile not found' });
+      }
+
+      const jobs = database
+        .prepare(
+          `SELECT j.id, j.company_id, j.title, j.description, j.min_cgpa, j.allowed_branch,
+                  j.max_backlogs, j.last_date, j.status, j.created_at,
+                  c.company_name AS company,
+                  (SELECT COUNT(*) FROM applications a WHERE a.job_id = j.id) AS applicant_count
+           FROM jobs j
+           JOIN companies c ON j.company_id = c.id
+           WHERE j.company_id = ?
+           ORDER BY j.id DESC`
+        )
+        .all(company.id);
+
+      return res.json({ jobs });
+    }
+
     const jobs = database
       .prepare(
-        `SELECT j.id, j.title, j.company, j.min_cgpa, j.allowed_branch, j.max_backlogs, j.created_by, j.created_at,
-                u.name AS created_by_name
+        `SELECT j.id, j.company_id, j.title, j.description, j.min_cgpa, j.allowed_branch,
+                j.max_backlogs, j.last_date, j.status, j.created_at,
+                c.company_name AS company, u.status AS company_status,
+                (SELECT COUNT(*) FROM applications a WHERE a.job_id = j.id) AS applicant_count
          FROM jobs j
-         LEFT JOIN users u ON j.created_by = u.id
+         JOIN companies c ON j.company_id = c.id
+         JOIN users u ON c.user_id = u.id
          ORDER BY j.id DESC`
       )
       .all();
@@ -142,20 +374,29 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
     return res.json({ jobs });
   });
 
-  app.post('/api/jobs', authenticateToken, requireRole('recruiter', 'admin'), (req, res) => {
-    const { title, company, min_cgpa, allowed_branch, max_backlogs } = req.body || {};
+  app.post('/api/jobs', authenticateToken, requireRole('company'), (req, res) => {
+    const company = database
+      .prepare('SELECT id, company_name FROM companies WHERE user_id = ?')
+      .get(req.user.id);
+
+    if (!company) {
+      return res.status(404).json({ error: 'Company profile not found' });
+    }
+
+    const { title, description, min_cgpa, allowed_branch, max_backlogs, last_date } = req.body || {};
 
     const cleanTitle = typeof title === 'string' ? title.trim() : '';
-    const cleanCompany = typeof company === 'string' ? company.trim() : '';
+    const cleanDescription = typeof description === 'string' ? description.trim() : '';
     const cleanBranch = typeof allowed_branch === 'string' ? allowed_branch.trim().toUpperCase() : '';
+    const cleanLastDate = typeof last_date === 'string' ? last_date.trim() : '';
     const parsedCgpa = Number(min_cgpa);
     const parsedBacklogs = Number(max_backlogs);
 
     if (!cleanTitle) {
       return res.status(400).json({ error: 'Job title is required' });
     }
-    if (!cleanCompany) {
-      return res.status(400).json({ error: 'Company name is required' });
+    if (!cleanDescription) {
+      return res.status(400).json({ error: 'Job description is required' });
     }
     if (min_cgpa === '' || min_cgpa === null || min_cgpa === undefined || !Number.isFinite(parsedCgpa) || parsedCgpa < 0 || parsedCgpa > 10) {
       return res.status(400).json({ error: 'Minimum CGPA must be between 0 and 10' });
@@ -166,20 +407,74 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
     if (max_backlogs === '' || max_backlogs === null || max_backlogs === undefined || !Number.isInteger(parsedBacklogs) || parsedBacklogs < 0) {
       return res.status(400).json({ error: 'Maximum backlogs must be a non-negative whole number' });
     }
+    if (!DATE_REGEX.test(cleanLastDate)) {
+      return res.status(400).json({ error: 'Last date must be a valid date (YYYY-MM-DD)' });
+    }
 
     const result = database
       .prepare(
-        `INSERT INTO jobs (title, company, min_cgpa, allowed_branch, max_backlogs, created_by)
-         VALUES (?, ?, ?, ?, ?, ?)`
+        `INSERT INTO jobs (company_id, title, description, min_cgpa, allowed_branch, max_backlogs, last_date, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(cleanTitle, cleanCompany, parsedCgpa, cleanBranch, parsedBacklogs, req.user.id);
+      .run(
+        company.id,
+        cleanTitle,
+        cleanDescription,
+        parsedCgpa,
+        cleanBranch,
+        parsedBacklogs,
+        cleanLastDate,
+        'active'
+      );
 
     const job = database
-      .prepare('SELECT id, title, company, min_cgpa, allowed_branch, max_backlogs, created_by, created_at FROM jobs WHERE id = ?')
+      .prepare(
+        `SELECT j.id, j.company_id, j.title, j.description, j.min_cgpa, j.allowed_branch,
+                j.max_backlogs, j.last_date, j.status, j.created_at,
+                c.company_name AS company
+         FROM jobs j
+         JOIN companies c ON j.company_id = c.id
+         WHERE j.id = ?`
+      )
       .get(result.lastInsertRowid);
 
     return res.status(201).json({
       message: 'Job posted successfully',
+      job
+    });
+  });
+
+  app.patch('/api/jobs/:id/status', authenticateToken, requireRole('placement_cell'), (req, res) => {
+    const jobId = Number(req.params.id);
+    if (!Number.isInteger(jobId) || jobId <= 0) {
+      return res.status(400).json({ error: 'Invalid job ID' });
+    }
+
+    const { status } = req.body || {};
+    if (!['active', 'deactivated'].includes(status)) {
+      return res.status(400).json({ error: 'Status must be active or deactivated' });
+    }
+
+    const existing = database.prepare('SELECT id FROM jobs WHERE id = ?').get(jobId);
+    if (!existing) {
+      return res.status(404).json({ error: 'Job not found' });
+    }
+
+    database.prepare('UPDATE jobs SET status = ? WHERE id = ?').run(status, jobId);
+
+    const job = database
+      .prepare(
+        `SELECT j.id, j.company_id, j.title, j.description, j.min_cgpa, j.allowed_branch,
+                j.max_backlogs, j.last_date, j.status, j.created_at,
+                c.company_name AS company
+         FROM jobs j
+         JOIN companies c ON j.company_id = c.id
+         WHERE j.id = ?`
+      )
+      .get(jobId);
+
+    return res.json({
+      message: `Job ${status === 'deactivated' ? 'deactivated' : 'activated'} successfully`,
       job
     });
   });
@@ -208,7 +503,13 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
     }
 
     const job = database
-      .prepare('SELECT id, title, company, min_cgpa, allowed_branch, max_backlogs FROM jobs WHERE id = ?')
+      .prepare(
+        `SELECT j.id, j.title, j.description, j.min_cgpa, j.allowed_branch, j.max_backlogs, j.last_date,
+                c.company_name AS company
+         FROM jobs j
+         JOIN companies c ON j.company_id = c.id
+         WHERE j.id = ?`
+      )
       .get(jobId);
 
     if (!job) {
@@ -223,49 +524,344 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
       return res.status(404).json({ error: 'Student profile not found' });
     }
 
-    const cgpaPassed = student.cgpa >= job.min_cgpa;
-    const allowedBranches = job.allowed_branch
-      .split(',')
-      .map((item) => item.trim().toUpperCase())
-      .filter(Boolean);
-    const studentBranch = student.branch.trim().toUpperCase();
-    const branchPassed = allowedBranches.includes('ALL') || allowedBranches.includes(studentBranch);
-    const backlogsPassed = student.backlogs <= job.max_backlogs;
-
-    const reasons = [];
-    if (cgpaPassed) {
-      reasons.push(`CGPA ${student.cgpa} meets the minimum requirement of ${job.min_cgpa}`);
-    } else {
-      reasons.push(`CGPA ${student.cgpa} is below the minimum requirement of ${job.min_cgpa}`);
-    }
-
-    if (branchPassed) {
-      reasons.push(`Branch ${studentBranch} is eligible (${job.allowed_branch})`);
-    } else {
-      reasons.push(`Branch ${studentBranch} is not in allowed branches (${job.allowed_branch})`);
-    }
-
-    if (backlogsPassed) {
-      reasons.push(`Backlogs (${student.backlogs}) are within the maximum limit of ${job.max_backlogs}`);
-    } else {
-      reasons.push(`Backlogs (${student.backlogs}) exceed the maximum limit of ${job.max_backlogs}`);
-    }
-
-    const eligible = cgpaPassed && branchPassed && backlogsPassed;
+    const evaluation = evaluateEligibility(student, job);
 
     return res.json({
-      eligible,
+      eligible: evaluation.eligible,
       job,
-      reasons,
-      checks: {
-        cgpa: cgpaPassed,
-        branch: branchPassed,
-        backlogs: backlogsPassed
-      }
+      checks: evaluation.checks,
+      reasons: evaluation.reasons
     });
   });
 
-  app.get('/api/students', authenticateToken, requireRole('recruiter', 'admin'), (req, res) => {
+  app.post('/api/jobs/:id/apply', authenticateToken, requireRole('student'), (req, res) => {
+    const jobId = Number(req.params.id);
+    if (!Number.isInteger(jobId) || jobId <= 0) {
+      return res.status(400).json({ error: 'Invalid job ID' });
+    }
+
+    const job = database
+      .prepare(
+        `SELECT j.id, j.title, j.min_cgpa, j.allowed_branch, j.max_backlogs, j.status,
+                c.company_name AS company, u.status AS company_status
+         FROM jobs j
+         JOIN companies c ON j.company_id = c.id
+         JOIN users u ON c.user_id = u.id
+         WHERE j.id = ?`
+      )
+      .get(jobId);
+
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found' });
+    }
+
+    if (job.status !== 'active' || job.company_status !== 'active') {
+      return res.status(400).json({ error: 'This job is no longer accepting applications' });
+    }
+
+    const student = database
+      .prepare('SELECT id, branch, cgpa, backlogs FROM students WHERE user_id = ?')
+      .get(req.user.id);
+
+    if (!student) {
+      return res.status(404).json({ error: 'Student profile not found' });
+    }
+
+    const existingApplication = database
+      .prepare('SELECT id FROM applications WHERE job_id = ? AND student_id = ?')
+      .get(jobId, student.id);
+
+    if (existingApplication) {
+      return res.status(409).json({ error: 'You have already applied to this job' });
+    }
+
+    const evaluation = evaluateEligibility(student, job);
+    if (!evaluation.eligible) {
+      return res.status(400).json({
+        error: `Not eligible to apply: ${evaluation.failureReasons.join('; ')}`,
+        reasons: evaluation.failureReasons
+      });
+    }
+
+    const result = database
+      .prepare('INSERT INTO applications (job_id, student_id, status) VALUES (?, ?, ?)')
+      .run(jobId, student.id, 'Applied');
+
+    const application = database
+      .prepare(
+        `SELECT a.id, a.job_id, a.student_id, a.status, a.applied_at,
+                j.title AS job_title, c.company_name AS company
+         FROM applications a
+         JOIN jobs j ON a.job_id = j.id
+         JOIN companies c ON j.company_id = c.id
+         WHERE a.id = ?`
+      )
+      .get(result.lastInsertRowid);
+
+    return res.status(201).json({
+      message: 'Application submitted successfully',
+      application
+    });
+  });
+
+  app.get('/api/applications', authenticateToken, (req, res) => {
+    if (req.user.role === 'student') {
+      const student = database
+        .prepare('SELECT id FROM students WHERE user_id = ?')
+        .get(req.user.id);
+
+      if (!student) {
+        return res.status(404).json({ error: 'Student profile not found' });
+      }
+
+      const applications = database
+        .prepare(
+          `SELECT a.id, a.job_id, a.status, a.applied_at,
+                  j.title AS job_title, c.company_name AS company
+           FROM applications a
+           JOIN jobs j ON a.job_id = j.id
+           JOIN companies c ON j.company_id = c.id
+           WHERE a.student_id = ?
+           ORDER BY a.id DESC`
+        )
+        .all(student.id);
+
+      return res.json({ applications });
+    }
+
+    if (req.user.role === 'company') {
+      const company = database
+        .prepare('SELECT id FROM companies WHERE user_id = ?')
+        .get(req.user.id);
+
+      if (!company) {
+        return res.status(404).json({ error: 'Company profile not found' });
+      }
+
+      const applications = database
+        .prepare(
+          `SELECT a.id, a.job_id, a.student_id, a.status, a.applied_at,
+                  j.title AS job_title, c.company_name AS company,
+                  u.name AS student_name, s.branch, s.cgpa
+           FROM applications a
+           JOIN jobs j ON a.job_id = j.id
+           JOIN companies c ON j.company_id = c.id
+           JOIN students s ON a.student_id = s.id
+           JOIN users u ON s.user_id = u.id
+           WHERE j.company_id = ?
+           ORDER BY a.id DESC`
+        )
+        .all(company.id);
+
+      return res.json({ applications });
+    }
+
+    const applications = database
+      .prepare(
+        `SELECT a.id, a.job_id, a.student_id, a.status, a.applied_at,
+                j.title AS job_title, c.company_name AS company,
+                u.name AS student_name, s.branch, s.cgpa
+         FROM applications a
+         JOIN jobs j ON a.job_id = j.id
+         JOIN companies c ON j.company_id = c.id
+         JOIN students s ON a.student_id = s.id
+         JOIN users u ON s.user_id = u.id
+         ORDER BY a.id DESC`
+      )
+      .all();
+
+    return res.json({ applications });
+  });
+
+  app.get('/api/jobs/:id/applications', authenticateToken, requireRole('company'), (req, res) => {
+    const jobId = Number(req.params.id);
+    if (!Number.isInteger(jobId) || jobId <= 0) {
+      return res.status(400).json({ error: 'Invalid job ID' });
+    }
+
+    const company = database
+      .prepare('SELECT id FROM companies WHERE user_id = ?')
+      .get(req.user.id);
+
+    if (!company) {
+      return res.status(404).json({ error: 'Company profile not found' });
+    }
+
+    const job = database
+      .prepare('SELECT id, company_id, title FROM jobs WHERE id = ?')
+      .get(jobId);
+
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found' });
+    }
+
+    if (job.company_id !== company.id) {
+      return res.status(403).json({ error: 'Access denied for this job posting' });
+    }
+
+    const applications = database
+      .prepare(
+        `SELECT a.id, a.job_id, a.student_id, a.status, a.applied_at,
+                u.name AS student_name, u.email AS student_email,
+                s.branch, s.cgpa, s.backlogs, s.phone,
+                o.id AS offer_id, o.filename AS offer_filename
+         FROM applications a
+         JOIN students s ON a.student_id = s.id
+         JOIN users u ON s.user_id = u.id
+         LEFT JOIN offers o ON o.application_id = a.id
+         WHERE a.job_id = ?
+         ORDER BY a.id DESC`
+      )
+      .all(jobId);
+
+    return res.json({ job, applications });
+  });
+
+  app.patch('/api/applications/:id/status', authenticateToken, requireRole('company'), (req, res) => {
+    const applicationId = Number(req.params.id);
+    if (!Number.isInteger(applicationId) || applicationId <= 0) {
+      return res.status(400).json({ error: 'Invalid application ID' });
+    }
+
+    const { status } = req.body || {};
+    if (!['Shortlisted', 'Selected', 'Rejected'].includes(status)) {
+      return res.status(400).json({ error: 'Status must be Shortlisted, Selected, or Rejected' });
+    }
+
+    const company = database
+      .prepare('SELECT id FROM companies WHERE user_id = ?')
+      .get(req.user.id);
+
+    if (!company) {
+      return res.status(404).json({ error: 'Company profile not found' });
+    }
+
+    const existing = database
+      .prepare(
+        `SELECT a.id, j.company_id
+         FROM applications a
+         JOIN jobs j ON a.job_id = j.id
+         WHERE a.id = ?`
+      )
+      .get(applicationId);
+
+    if (!existing) {
+      return res.status(404).json({ error: 'Application not found' });
+    }
+
+    if (existing.company_id !== company.id) {
+      return res.status(403).json({ error: 'Access denied for this application' });
+    }
+
+    database
+      .prepare('UPDATE applications SET status = ? WHERE id = ?')
+      .run(status, applicationId);
+
+    const application = database
+      .prepare(
+        `SELECT a.id, a.job_id, a.student_id, a.status, a.applied_at,
+                u.name AS student_name, s.branch, s.cgpa
+         FROM applications a
+         JOIN students s ON a.student_id = s.id
+         JOIN users u ON s.user_id = u.id
+         WHERE a.id = ?`
+      )
+      .get(applicationId);
+
+    return res.json({
+      message: `Applicant status updated to ${status}`,
+      application
+    });
+  });
+
+  app.post('/api/applications/:id/offer', authenticateToken, requireRole('company'), (req, res) => {
+    const applicationId = Number(req.params.id);
+    if (!Number.isInteger(applicationId) || applicationId <= 0) {
+      return res.status(400).json({ error: 'Invalid application ID' });
+    }
+
+    const company = database
+      .prepare('SELECT id, company_name FROM companies WHERE user_id = ?')
+      .get(req.user.id);
+
+    if (!company) {
+      return res.status(404).json({ error: 'Company profile not found' });
+    }
+
+    const application = database
+      .prepare(
+        `SELECT a.id, a.status, j.company_id, j.title AS job_title,
+                c.company_name, u.name AS student_name, s.branch
+         FROM applications a
+         JOIN jobs j ON a.job_id = j.id
+         JOIN companies c ON j.company_id = c.id
+         JOIN students s ON a.student_id = s.id
+         JOIN users u ON s.user_id = u.id
+         WHERE a.id = ?`
+      )
+      .get(applicationId);
+
+    if (!application) {
+      return res.status(404).json({ error: 'Application not found' });
+    }
+
+    if (application.company_id !== company.id) {
+      return res.status(403).json({ error: 'Access denied for this application' });
+    }
+
+    if (application.status !== 'Selected') {
+      return res.status(400).json({ error: 'Offer letters can only be issued to selected students' });
+    }
+
+    const existingOffer = database
+      .prepare('SELECT id FROM offers WHERE application_id = ?')
+      .get(applicationId);
+
+    if (existingOffer) {
+      return res.status(409).json({ error: 'An offer letter has already been issued for this application' });
+    }
+
+    const safeSlug = application.student_name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_|_$/g, '');
+    const filename = `offer_${safeSlug || 'student'}_app_${applicationId}.txt`;
+    const filePath = path.join(uploadsDir, filename);
+
+    const content = [
+      'TALENT HUB - OFFICIAL OFFER LETTER',
+      '==================================',
+      `Candidate: ${application.student_name}`,
+      `Branch: ${application.branch}`,
+      `Company: ${application.company_name}`,
+      `Role: ${application.job_title}`,
+      `Issued Date: ${new Date().toISOString().slice(0, 10)}`,
+      '',
+      `Dear ${application.student_name},`,
+      `Congratulations on your selection for the ${application.job_title} role at ${application.company_name}.`,
+      'Please review and retain this offer letter from the Talent Hub portal.',
+      '',
+      'Regards,',
+      `${application.company_name} Hiring Team`
+    ].join('\n');
+
+    fs.writeFileSync(filePath, content, 'utf8');
+
+    const result = database
+      .prepare('INSERT INTO offers (application_id, filename) VALUES (?, ?)')
+      .run(applicationId, filename);
+
+    const offer = database
+      .prepare('SELECT id, application_id, filename, issued_at FROM offers WHERE id = ?')
+      .get(result.lastInsertRowid);
+
+    return res.status(201).json({
+      message: 'Offer letter issued successfully',
+      offer
+    });
+  });
+
+  app.get('/api/students', authenticateToken, requireRole('company', 'placement_cell'), (req, res) => {
     const branchQuery = typeof req.query.branch === 'string' ? req.query.branch.trim() : '';
 
     let students;
@@ -293,29 +889,149 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
     return res.json({ students });
   });
 
-  app.get('/api/offers', authenticateToken, requireRole('student'), (req, res) => {
-    const student = database
-      .prepare('SELECT id FROM students WHERE user_id = ?')
-      .get(req.user.id);
+  app.get('/api/companies', authenticateToken, requireRole('placement_cell'), (req, res) => {
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
 
-    if (!student) {
-      return res.status(404).json({ error: 'Student profile not found' });
+    let companies;
+    if (statusFilter && ['active', 'pending', 'rejected', 'deactivated'].includes(statusFilter)) {
+      companies = database
+        .prepare(
+          `SELECT c.id, c.user_id, c.company_name, u.name AS contact_person, u.email,
+                  c.website, c.phone, u.status, c.created_at
+           FROM companies c
+           JOIN users u ON c.user_id = u.id
+           WHERE u.status = ?
+           ORDER BY c.id DESC`
+        )
+        .all(statusFilter);
+    } else {
+      companies = database
+        .prepare(
+          `SELECT c.id, c.user_id, c.company_name, u.name AS contact_person, u.email,
+                  c.website, c.phone, u.status, c.created_at
+           FROM companies c
+           JOIN users u ON c.user_id = u.id
+           ORDER BY c.id DESC`
+        )
+        .all();
+    }
+
+    return res.json({ companies });
+  });
+
+  app.patch('/api/companies/:id/status', authenticateToken, requireRole('placement_cell'), (req, res) => {
+    const companyId = Number(req.params.id);
+    if (!Number.isInteger(companyId) || companyId <= 0) {
+      return res.status(400).json({ error: 'Invalid company ID' });
+    }
+
+    const { status } = req.body || {};
+    if (!['active', 'rejected', 'deactivated'].includes(status)) {
+      return res.status(400).json({ error: 'Status must be active, rejected, or deactivated' });
+    }
+
+    const company = database
+      .prepare('SELECT id, user_id, company_name FROM companies WHERE id = ?')
+      .get(companyId);
+
+    if (!company) {
+      return res.status(404).json({ error: 'Company not found' });
+    }
+
+    database
+      .prepare('UPDATE users SET status = ? WHERE id = ?')
+      .run(status, company.user_id);
+
+    const updated = database
+      .prepare(
+        `SELECT c.id, c.user_id, c.company_name, u.name AS contact_person, u.email,
+                c.website, c.phone, u.status, c.created_at
+         FROM companies c
+         JOIN users u ON c.user_id = u.id
+         WHERE c.id = ?`
+      )
+      .get(companyId);
+
+    const actionVerb =
+      status === 'active' ? 'approved' : status === 'rejected' ? 'rejected' : 'deactivated';
+
+    return res.json({
+      message: `${company.company_name} has been ${actionVerb}.`,
+      company: updated
+    });
+  });
+
+  app.get('/api/placement/summary', authenticateToken, requireRole('placement_cell'), (req, res) => {
+    const students = database.prepare('SELECT COUNT(*) AS count FROM students').get().count;
+    const approved_companies = database
+      .prepare("SELECT COUNT(*) AS count FROM companies c JOIN users u ON c.user_id = u.id WHERE u.status = 'active'")
+      .get().count;
+    const pending_companies = database
+      .prepare("SELECT COUNT(*) AS count FROM companies c JOIN users u ON c.user_id = u.id WHERE u.status = 'pending'")
+      .get().count;
+    const jobs = database.prepare('SELECT COUNT(*) AS count FROM jobs').get().count;
+    const applications = database.prepare('SELECT COUNT(*) AS count FROM applications').get().count;
+    const selected_students = database
+      .prepare("SELECT COUNT(DISTINCT student_id) AS count FROM applications WHERE status = 'Selected'")
+      .get().count;
+
+    return res.json({
+      counts: {
+        students,
+        approved_companies,
+        pending_companies,
+        jobs,
+        applications,
+        selected_students
+      }
+    });
+  });
+
+  app.get('/api/offers', authenticateToken, requireRole('student', 'placement_cell'), (req, res) => {
+    if (req.user.role === 'student') {
+      const student = database
+        .prepare('SELECT id FROM students WHERE user_id = ?')
+        .get(req.user.id);
+
+      if (!student) {
+        return res.status(404).json({ error: 'Student profile not found' });
+      }
+
+      const offers = database
+        .prepare(
+          `SELECT o.id, o.application_id, o.filename, o.issued_at,
+                  j.title AS job_title, c.company_name AS company
+           FROM offers o
+           JOIN applications a ON o.application_id = a.id
+           JOIN jobs j ON a.job_id = j.id
+           JOIN companies c ON j.company_id = c.id
+           WHERE a.student_id = ?
+           ORDER BY o.id DESC`
+        )
+        .all(student.id);
+
+      return res.json({ offers });
     }
 
     const offers = database
       .prepare(
-        `SELECT o.id, o.job_id, o.filename, o.issued_at, j.title AS job_title, j.company
+        `SELECT o.id, o.application_id, o.filename, o.issued_at,
+                j.title AS job_title, c.company_name AS company,
+                u.name AS student_name, s.branch
          FROM offers o
-         JOIN jobs j ON o.job_id = j.id
-         WHERE o.student_id = ?
+         JOIN applications a ON o.application_id = a.id
+         JOIN jobs j ON a.job_id = j.id
+         JOIN companies c ON j.company_id = c.id
+         JOIN students s ON a.student_id = s.id
+         JOIN users u ON s.user_id = u.id
          ORDER BY o.id DESC`
       )
-      .all(student.id);
+      .all();
 
     return res.json({ offers });
   });
 
-  app.get('/api/offers/:id/download', authenticateToken, requireRole('student'), (req, res) => {
+  app.get('/api/offers/:id/download', authenticateToken, requireRole('student', 'placement_cell'), (req, res) => {
     const offerId = Number(req.params.id);
     if (!Number.isInteger(offerId) || offerId <= 0) {
       return res.status(400).json({ error: 'Invalid offer ID' });
@@ -325,7 +1041,8 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
       .prepare(
         `SELECT o.id, o.filename, s.user_id
          FROM offers o
-         JOIN students s ON o.student_id = s.id
+         JOIN applications a ON o.application_id = a.id
+         JOIN students s ON a.student_id = s.id
          WHERE o.id = ?`
       )
       .get(offerId);
@@ -334,7 +1051,7 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
       return res.status(404).json({ error: 'Offer letter not found' });
     }
 
-    if (offer.user_id !== req.user.id) {
+    if (req.user.role === 'student' && offer.user_id !== req.user.id) {
       return res.status(403).json({ error: 'Access denied for this offer letter' });
     }
 
@@ -353,4 +1070,4 @@ function createApp({ db, uploadsDir = DEFAULT_UPLOADS_DIR } = {}) {
   return app;
 }
 
-module.exports = { createApp };
+module.exports = { createApp, evaluateEligibility };

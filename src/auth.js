@@ -25,24 +25,42 @@ function generateToken(user) {
   );
 }
 
-function authenticateToken(req, res, next) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Authentication required' });
-  }
+function createAuthenticateToken(database) {
+  return (req, res, next) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
 
-  const token = authHeader.slice(7).trim();
-  if (!token) {
-    return res.status(401).json({ error: 'Authentication required' });
-  }
+    const token = authHeader.slice(7).trim();
+    if (!token) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
 
-  try {
-    req.user = jwt.verify(token, JWT_SECRET);
-    return next();
-  } catch (err) {
-    return res.status(401).json({ error: 'Invalid or expired token' });
-  }
+    try {
+      const payload = jwt.verify(token, JWT_SECRET);
+      if (database) {
+        const userRecord = database
+          .prepare('SELECT id, name, email, role, status FROM users WHERE id = ?')
+          .get(payload.id);
+        if (!userRecord) {
+          return res.status(401).json({ error: 'Account not found' });
+        }
+        if (userRecord.status !== 'active') {
+          return res.status(403).json({ error: 'Account is not active' });
+        }
+        req.user = userRecord;
+      } else {
+        req.user = payload;
+      }
+      return next();
+    } catch (err) {
+      return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+  };
 }
+
+const authenticateToken = createAuthenticateToken();
 
 function requireRole(...roles) {
   return (req, res, next) => {
@@ -57,6 +75,7 @@ module.exports = {
   hashPassword,
   comparePassword,
   generateToken,
+  createAuthenticateToken,
   authenticateToken,
   requireRole
 };
